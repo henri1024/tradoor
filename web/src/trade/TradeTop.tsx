@@ -12,12 +12,12 @@ import { readJson } from '../lib/prefs';
 import { toast } from '../lib/toasts';
 import { tl, tlf } from '../lib/i18n';
 import { doc } from '../workspace/store';
-import { chartPrefs, closePrefs, flatten, setChartPrefs, start, trade } from './client';
+import { chartPrefs, closePrefs, flatten, openAccounts, setChartPrefs, trade } from './client';
 import { netName, VENUE_NAME } from './protocol';
 import './trade.css';
 
 export default function TradeTop() {
-  start();
+  openAccounts();
   const [open, setOpen] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   useDismiss(open, () => setOpen(false));

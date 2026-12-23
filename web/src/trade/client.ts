@@ -3,7 +3,8 @@
  * account it follows as signals for the panels, and the asks to it. Which
  * accounts there are lives in the worker's storage, never in the workspace or
  * on tradoor's server; this browser only counts them, to know whether to
- * start the worker on the next visit.
+ * start the worker on the next visit. A guest who never had one goes without
+ * it until something is asked of it (`openAccounts`).
  */
 import { createSignal } from 'solid-js';
 import { parseMarket } from '../lib/markets';
@@ -17,6 +18,7 @@ import { approveAgent, splitSignature } from './hyperliquid';
 import { setTradeOn } from './present';
 import { settle } from './settle';
 import './keypad';
+import { mayHold } from './holder';
 import { cutShort, watchLeaving } from './algo-notice';
 import { noteFills } from './fill-notify';
 import { DEFAULT_GUARDS, isSpot, PAPER_ID, spotPair, VENUE_INFO, type AccountRef, type AccountState, type Activity, type AlgoSpec, type AlgoState, type Books, type FromWorker, type FundingPay, type Guards, type Link, type MarketInfo, type Network, type OpenOrder, type OrderRequest, type PastOrder, type Position, type ToWorker, type VaultState, type Venue } from './protocol';
@@ -85,6 +87,8 @@ export function setPaper(on: boolean): void {
 /** The worker, started the first time anything asks. */
 export function start(): Worker {
   if (worker) return worker;
+  // Opened without it, its accounts were none; now they are its to say.
+  setReady(false);
   watchLeaving(algos);
   cut = cutShort();
   if (cut.length) {
@@ -190,6 +194,17 @@ export function start(): Worker {
 /** Starts the worker on a visit when this browser has accounts. */
 export function resume(): void {
   if (Number(readJson(COUNT_KEY)) > 0) start();
+}
+
+/**
+ * What shows the accounts asks for them as it opens. Only a browser signed in has any (holder.ts:
+ * no session, no holder), and signing in loads the page again: a guest's are none at once, without a
+ * worker started to say so. One counted before is still looked for, which sets the count right.
+ */
+export function openAccounts(): void {
+  if (worker) return;
+  if (mayHold(session() !== null || import.meta.env.DEV, readJson(COUNT_KEY))) start();
+  else setReady(true);
 }
 
 function ask<T = unknown>(make: (id: number) => ToWorker): Promise<{ error: string | null; data?: T }> {

@@ -1,5 +1,5 @@
 import { assert, assertEquals } from 'jsr:@std/assert';
-import { askHolder, untilAnswered, waitOf, type Holder } from './holder.ts';
+import { askHolder, mayHold, untilAnswered, waitOf, type Holder } from './holder.ts';
 
 const AUTH = { 'x-tradoor-session': 'cookie' };
 const good = () => new Response(JSON.stringify({ holder: 'a'.repeat(32), key: btoa('\x07'.repeat(32)) }));
@@ -35,4 +35,13 @@ Deno.test('another ask taking over ends this one, its key wiped', async () => {
 
 Deno.test('the waits grow to fifteen seconds', () => {
   assertEquals([0, 1, 2, 3, 4, 30].map((n) => waitOf(n, 0.5)), [1000, 2000, 4000, 8000, 15000, 15000]);
+});
+
+Deno.test('only a guest who never had an account goes without the order worker', () => {
+  assertEquals(mayHold(false, null), false, 'a first visit');
+  assertEquals(mayHold(false, 0), false, 'the last account taken off, then signed out');
+  assertEquals(mayHold(false, 'x'), false);
+  assertEquals(mayHold(true, null), true, 'signed in: accounts may be here, counted or not');
+  assertEquals(mayHold(true, 0), true);
+  assertEquals(mayHold(false, 2), true, 'signed out since: looked for once more, which sets the count right');
 });

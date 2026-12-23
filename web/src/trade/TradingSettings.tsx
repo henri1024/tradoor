@@ -7,7 +7,7 @@ import { createSignal, For, onMount, Show } from 'solid-js';
 import { EXCHANGES, ExchangeLogo } from '../lib/exchanges';
 import { VenueLogo } from './venue-logo';
 import { AccountRow, AddAccount, GuardsBox, Vault, type NetTag } from './AccountsView';
-import { addAccountAsked, askAddAccount, chartPrefs, closePrefs, DEFAULT_PARTS, DEFAULT_PROTECT, protectPrefs, setChartPrefs, setClosePrefs, setJournalSync, setProtectPrefs, start, journalSync, trade, type FillMarks, type ProtectPrefs } from './client';
+import { addAccountAsked, askAddAccount, chartPrefs, closePrefs, DEFAULT_PARTS, DEFAULT_PROTECT, openAccounts, protectPrefs, setChartPrefs, setClosePrefs, setJournalSync, setProtectPrefs, journalSync, trade, type FillMarks, type ProtectPrefs } from './client';
 import { WheelNum } from './WheelNum';
 import { FILL_KINDS, KIND_HINTS, KIND_NAMES, NOTIFY_DEFAULTS, type KindPrefs } from './fill-events';
 import { notifyPrefs, playTone, setNotifyPrefs } from './fill-notify';
@@ -44,7 +44,7 @@ const ABOUT: Record<Venue, string> = {
 };
 
 export default function TradingSettings() {
-  onMount(start);
+  onMount(openAccounts);
   const [tab, setTab] = createSignal<(typeof TABS)[number]['id']>('accounts');
   /** Adding one: null shows the list, 'pick' the exchanges, an exchange its details. */
   const [adding, setAdding] = createSignal<null | 'pick' | Venue>(null);

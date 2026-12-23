@@ -30,6 +30,12 @@ export async function askHolder(url: URL | string, auth: Record<string, string>,
 /** The wait before each new ask: 1, 2, 4, 8 s, then every 15, a fifth either way so browsers do not all ask at once. */
 export const waitOf = (tries: number, random = Math.random()): number => Math.min(15_000, 1000 * 2 ** Math.min(tries, 4)) * (0.8 + 0.4 * random);
 
+/**
+ * Whether this browser may have accounts to open: signed in, or with some counted on an earlier visit.
+ * A guest's are none (`askHolder`), so the page need start nothing to find that out.
+ */
+export const mayHold = (signedIn: boolean, counted: unknown): boolean => signedIn || Number(counted) > 0;
+
 /** Asked until answered. `unanswered` is told once, at the first silence; null when `stale` says another ask took over. */
 export async function untilAnswered(ask: () => Promise<Holder | null | undefined>, stale: () => boolean, unanswered: () => void | Promise<void>, pause: (ms: number) => Promise<void>): Promise<{ who: Holder | null } | null> {
   for (let tries = 0; ; tries++) {

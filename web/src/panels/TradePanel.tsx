@@ -32,7 +32,7 @@ import { Basket, Hedge } from '../trade/Basket';
 import { Scaler } from '../trade/Scaler';
 import { ConditionsEditor, useConditions } from '../trade/Conditions';
 import { formatPrice } from '../lib/format';
-import { accountPicked, askAddAccount, coinOfMarket, follow, leverage, order, pickedAccount, placeOf, runAlgo, spotMarket, spotOfMarket, spotRead, start, trade, unlock } from '../trade/client';
+import { accountPicked, askAddAccount, coinOfMarket, follow, leverage, openAccounts, order, pickedAccount, placeOf, runAlgo, spotMarket, spotOfMarket, spotRead, trade, unlock } from '../trade/client';
 import { coins, pct, price, short, usd } from '../trade/format';
 import { fillEstimate } from '../trade/fill-estimate';
 import { countdown, fundingRate, nextFunding } from '../trade/funding-now';
@@ -70,7 +70,7 @@ export function useAccount(panelId: string, onlyTrading = false) {
 }
 
 export default function TradePanel(props: { panel: TradePanelState }) {
-  onMount(start);
+  onMount(openAccounts);
   const market = () => marketOf(props.panel);
   const { account, pick } = useAccount(props.panel.id);
   // Training picks its coin on its chart, and has its one account.

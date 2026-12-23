@@ -11,7 +11,7 @@ import { Portal } from 'solid-js/web';
 import { formatClock, formatDateTime } from '../lib/timezone';
 import { readJson, writePref } from '../lib/prefs';
 import { toast } from '../lib/toasts';
-import { cancel, closePrefs, liqOf, flatten, fundingHistory, history, order, placeOf, protectPrefs, start, trade } from '../trade/client';
+import { cancel, closePrefs, liqOf, flatten, fundingHistory, history, openAccounts, order, placeOf, protectPrefs, trade } from '../trade/client';
 import { distance, exitPnl, markOf } from '../trade/liq';
 import { waitingExits } from '../trade/waiting-exits';
 import { fundingWhileOpen, realizedOf } from '../trade/realized';
@@ -87,7 +87,7 @@ const TABS: { id: Tab; label: string }[] = [
 const visited = new Map<string, Tab>();
 
 export default function PositionsPanel(props: { panel: PositionsPanelState; extra?: { label: string; view: () => JSXElement } }) {
-  onMount(start);
+  onMount(openAccounts);
   // Kept in this browser: what loads first carries none of the order system.
   const tabKey = `positionsTab:${props.panel.id}`;
   const stored = readJson(tabKey) as Tab;
