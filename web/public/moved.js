@@ -4,8 +4,8 @@
 // link would let whoever made the link choose it, and knowing a browser's id is
 // what opens its drawings and layout.
 //
-// A plain script, run before the app. Deferred scripts and modules run in the
-// page's order, so its tag stays above theirs.
+// A plain script that nothing waits for: whenever it comes, the app has not
+// started on the old address (main.tsx) and has not been held up on this one.
 'use strict';
 (() => {
   const HOME = 'tradoorterminal.com';

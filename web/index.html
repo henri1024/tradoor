@@ -4,9 +4,9 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark" />
-    <!-- Before anything of the app: on the old address, on to tradoorterminal.com (public/moved.js).
-         Deferred, so the page's files load beside it and not after it; the app, a module, still runs after it. -->
-    <script src="/moved.js" defer></script>
+    <!-- On the old address, on to tradoorterminal.com (public/moved.js). Nothing waits for it: the app does
+         not start on that address (main.tsx), and here the script has nothing to do. -->
+    <script src="/moved.js" async></script>
     <meta name="theme-color" content="#070907" />
     <title>Tradoor Terminal — high-performance order flow trading terminal, open source</title>
     <meta name="description" content="Footprint charts, TPO market profile, order book heatmap, CVD, DOM and tape, drawn by a Rust and WebAssembly engine. Free and open source, live from 26 exchanges." />
