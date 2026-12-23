@@ -83,7 +83,9 @@ const SECTIONS: { id: string; title: string; rows: Row[]; trading?: boolean }[] 
       { what: 'Finish a path', keys: k('Enter') },
       { what: 'Finish a path', mouse: 'double-click' },
       { what: 'A drawing’s settings: style, text, coordinates, visibility', mouse: 'double-click it' },
-      { what: 'Copy a 4K picture of the chart (with Shift: save the file)', acts: ['picture'] },
+      { what: 'Copy a 4K picture of the chart', acts: ['picture'] },
+      { what: 'Save a 4K picture of the chart', acts: ['pictureSave'] },
+      { what: 'Copy a link to a picture of the chart', acts: ['pictureLink'] },
     ],
   },
   {

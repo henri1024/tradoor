@@ -4,6 +4,7 @@ import { Icon } from '../lib/icons';
 import { awaitDiscord, holdSession, startOver } from '../lib/owner';
 import { noteAccount, telegramNamed, username } from '../lib/username';
 import { UsernameClaim } from './Username';
+import SharedPictures from './SharedPictures';
 import { deviceZone, formatDateTime, LOCAL_ZONE, offsetMinutes, timeZone } from '../lib/timezone';
 import { tl, tlf } from '../lib/i18n';
 
@@ -400,6 +401,7 @@ export function AccountCard(props: { onSignedIn?: () => void }) {
                   </Show>
                   <UsernameClaim current={username()} />
                 </div>
+                <SharedPictures />
                 <Show when={!s().local || s().local?.password}>
                   <div class="set-actions">
                     <span class="dim">

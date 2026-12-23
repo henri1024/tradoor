@@ -15,6 +15,8 @@ export const DEFAULT_KEYS: Record<string, string> = {
   invert: 'alt+KeyI',
   alone: 'alt+Enter',
   picture: 'alt+KeyK',
+  pictureSave: 'alt+shift+KeyK',
+  pictureLink: 'ctrl+alt+KeyK',
   trendline: 'alt+KeyT',
   horizontal: 'alt+KeyH',
   vertical: 'alt+KeyV',
@@ -62,8 +64,9 @@ export function pressed(e: Press): string {
   return [e.ctrlKey && 'ctrl', e.altKey && 'alt', e.shiftKey && 'shift', e.metaKey && 'meta', code].filter(Boolean).join('+');
 }
 
+/** What a key does. One the reader gave an action goes before the same key an action came with. */
 export function actionOf(key: string, own: Changes = changes()): string | undefined {
-  return key ? [...new Set([...Object.keys(DEFAULT_KEYS), ...Object.keys(own)])].find((a) => keyFor(a, own) === key) : undefined;
+  return key ? [...new Set([...Object.keys(own), ...Object.keys(DEFAULT_KEYS)])].find((a) => keyFor(a, own) === key) : undefined;
 }
 /** What a press does. Shift held with a key that has none of its own is that key. */
 export const actionAt = (e: Press, own: Changes = changes()): string | undefined => actionOf(pressed(e), own) ?? (e.shiftKey ? actionOf(pressed({ ...pick(e), shiftKey: false }), own) : undefined);

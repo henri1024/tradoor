@@ -102,6 +102,9 @@
   .pr-card .noimg { display: grid; place-items: center; color: var(--dim); font-size: 10px; }
   .pr-card .what { flex: 1; min-width: 0; }
   .pr-card .about { -webkit-line-clamp: 3; display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; }
+  .list .pr-card > .acts { flex: none; align-self: flex-start; width: auto; }
+  .list .pr-card > .acts button { display: inline-flex; align-items: center; height: 25px; padding: 0 9px; line-height: 1; }
+  .list .pr-card > .acts button span { text-box: trim-both cap alphabetic; }
   .pr-card .place { flex: none; display: flex; flex-direction: column; align-items: center; gap: 4px; width: 28px; }
   .pr-card .place b { color: var(--bull); font-size: 15px; font-variant-numeric: tabular-nums; }
   .pr-card .place button { width: 28px; padding: 2px 0; font-size: 11px; line-height: 1.2; }
@@ -195,6 +198,7 @@
       <button type="button" role="tab" data-tab="scripts">Frost Script</button>
       <button type="button" role="tab" data-tab="alerts">Alerts</button>
       <button type="button" role="tab" data-tab="messenger">Messenger</button>
+      <button type="button" role="tab" data-tab="pictures">Pictures</button>
       <button type="button" role="tab" data-tab="sponsors">Sponsors</button>
       <button type="button" role="tab" data-tab="trading">Trading</button>
     </nav>
@@ -365,6 +369,14 @@
         <div id="ms-list" class="list"></div>
       </details>
       <p class="note">The newest 200, the newest first. Taken down, a message leaves every page within seconds; a muted sender is refused by browser and by address.</p>
+    </div>
+    </div>
+    <div class="tab" id="tab-pictures" hidden>
+    <div class="card">
+      <h2 id="pc-summary">Pictures shared by link</h2>
+      <div class="bar"><button type="button" id="pc-refresh">Refresh</button></div>
+      <div id="pc-list" class="list"></div>
+      <p class="note">The newest 100, the newest first. Taken down, a link shows nothing at once; a copy of the picture alone may stay in caches for a day.</p>
     </div>
     </div>
     <div class="tab" id="tab-sponsors" hidden>

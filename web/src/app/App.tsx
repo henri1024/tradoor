@@ -174,7 +174,7 @@ function onKeyDown(e: KeyboardEvent): void {
   // The training view's chart takes the drawing keys; the workspace's wait behind it.
   const training = trainingOpen();
   const inUse = (chart: ChartPanelState | null) => chartControllers.get(training ? TRAINING_CHART : (chart?.id ?? ''));
-  if (!training && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+  if (!training && (e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     setOverlay(overlay()?.kind === 'palette' ? null : { kind: 'palette' });
     return;
@@ -196,7 +196,9 @@ function onKeyDown(e: KeyboardEvent): void {
       reset: control && (() => control.resetView()),
       invert: chart && (() => patchPanel(chart.id, { invert: !chart.invert })),
       // A picture of the chart in use: shift saves the file instead of copying.
-      picture: control && (() => control.capture(e.shiftKey && !keyFor('picture').includes('shift'))),
+      picture: control && (() => control.capture(e.shiftKey && !keyFor('picture').includes('shift') ? 'save' : 'copy')),
+      pictureSave: control && (() => control.capture('save')),
+      pictureLink: control && (() => control.capture('link')),
     };
     const run = action in does ? does[action] : control && (() => control.tool(action));
     if (run) {

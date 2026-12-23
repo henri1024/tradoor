@@ -27,7 +27,8 @@ async function owl(): Promise<HTMLImageElement | null> {
 /** The strip's height over the chart, in CSS pixels. */
 const STRIP = 26;
 
-export async function titled({ picture, px }: { picture: ImageBitmap; px: number }, title: CaptureTitle): Promise<Blob> {
+/** Titled, as a PNG; past `most` bytes, where a limit is given, as the best JPEG that fits it. */
+export async function titled({ picture, px }: { picture: ImageBitmap; px: number }, title: CaptureTitle, most = Infinity): Promise<Blob> {
   const mark = title.mark ? await owl() : null;
   const canvas = document.createElement('canvas');
   const strip = Math.round(STRIP * px);
@@ -97,8 +98,13 @@ export async function titled({ picture, px }: { picture: ImageBitmap; px: number
   // The owl, where the live chart has it (the engine leaves it out of the picture), and the name beside it.
   ctx.globalAlpha = 1;
   if (mark && title.mark) signed(ctx, mark, title.mark.x, title.mark.y + STRIP, family, text);
-  return new Promise((resolve, reject) => canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('the picture was not made'))), 'image/png'));
+  let blob = await encoded(canvas, 'image/png');
+  for (const quality of [0.92, 0.8, 0.6]) if (blob.size > most) blob = await encoded(canvas, 'image/jpeg', quality);
+  return blob;
 }
+
+const encoded = (canvas: HTMLCanvasElement, type: string, quality?: number): Promise<Blob> =>
+  new Promise((resolve, reject) => canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('the picture was not made'))), type, quality));
 
 /** The name's sizes in a picture, in CSS pixels. */
 const [BIG, SMALL] = [11.5, 7.5];

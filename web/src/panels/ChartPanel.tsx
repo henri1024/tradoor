@@ -6,6 +6,7 @@
 import { batch, createEffect, createMemo, createSignal, For, type JSX, on, onCleanup, onMount, Show, untrack } from 'solid-js';
 import { lazy } from '../lib/lazy';
 import { watchPixels } from '../lib/pixel-size';
+import type { SnapAct } from '../lib/capture';
 import { chartPrefs, setChartPrefs, setFillFocus, positionsPanels, fillOnChart, ladderPress, pricePick, armedTool, chartControllers, chartView, setChartView, controllersChanged, covered, drawingsChanged, layersOpen, liveShapes, setLiveShapes, magnet, mobile, ready, setArmedTool, setControllersChanged, setDrawingsChanged, setLayersOpen, setMobileMenu, setOverlay, setShownPattern, setShownTrades, setStudyEditing, sharedRail, shownPattern, type ShownPattern, shownTrades, type ShownTrades, smoothZoom, studyEditing } from '../app/ui';
 import { Brand } from '../components/Brand';
 import { drawFavs, DrawingRail, favsOnChart, toolName, TOOLS } from './DrawingRail';
@@ -41,6 +42,8 @@ const Watermark = lazy(() => import('../components/Watermark'));
 const ScaleMenu = lazy(() => import('../components/ScaleMenu'));
 /** The TPO quick settings, loaded the first time they are opened. */
 const TpoMenu = lazy(() => import('../components/TpoMenu'));
+/** The camera's menu, loaded the first time it opens. */
+const SnapshotMenu = lazy(() => import('../components/SnapshotMenu'));
 import { VenueTag } from '../lib/exchanges';
 import { WatchlistToggle } from '../components/WatchlistToggle';
 import { liquidationVenues } from '../lib/liquidation-venues';
@@ -372,6 +375,8 @@ function ChartPanelMount(props: ChartPanelProps & { lost: () => void }) {
   useDismiss(tpoMenu, () => setTpoMenu(null));
   const [typeMenu, setTypeMenu] = createSignal<number | null>(null);
   useDismiss(typeMenu, () => setTypeMenu(null));
+  /** The camera, while its menu is open under it. */
+  const [snapMenu, setSnapMenu] = createSignal<HTMLElement | null>(null);
   /** A folded toolbar's footprint options, open at this x in it. */
   const [footprintMenu, setFootprintMenu] = createSignal<number | null>(null);
   useDismiss(footprintMenu, () => setFootprintMenu(null));
@@ -1616,8 +1621,8 @@ function ChartPanelMount(props: ChartPanelProps & { lost: () => void }) {
     }
   }
 
-  /** A picture of this chart, to the clipboard — or to a file when `save`. */
-  const capture = (save: boolean) => {
+  /** A picture of this chart: copied, saved, opened, or passed on by link. */
+  const capture = (act: SnapAct) => {
     const l = legend();
     const at = replayAt();
     const title = {
@@ -1631,7 +1636,8 @@ function ChartPanelMount(props: ChartPanelProps & { lost: () => void }) {
     };
     const name = `tradoor ${symbolOf(market())} ${tfLabel(timeframe())} ${formatFileTime(Date.now())}.png`;
     // Its code comes when first asked for, prefetched once the page is idle.
-    void import('../lib/capture').then((m) => m.captureChart(sid, name, title, save));
+    const chart = { market: market(), tf: timeframe() };
+    void import('../lib/capture').then((m) => m.snapshot(act, { take: m.chartShot(sid), name, title, chart }));
   };
 
   const undo = () => {
@@ -2218,9 +2224,11 @@ function ChartPanelMount(props: ChartPanelProps & { lost: () => void }) {
         <span class="sep" />
         <button
           class="tb"
-          data-tip="Copy a 4K picture of this chart · alt K — hold shift to save the file"
-          aria-label={tl('Copy a picture of this chart')}
-          onClick={(e) => capture(e.shiftKey)}
+          data-tip="Chart snapshot"
+          aria-label={tl('Chart snapshot')}
+          aria-haspopup="menu"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => (e.shiftKey ? capture('save') : setSnapMenu(snapMenu() ? null : e.currentTarget))}
         >
           <Icon name="camera" size={13} />
         </button>
@@ -2241,6 +2249,8 @@ function ChartPanelMount(props: ChartPanelProps & { lost: () => void }) {
           </div>
         )}
       </Show>
+
+      <Show when={snapMenu()}>{(under) => <SnapshotMenu under={under()} keys onPick={(act) => (setSnapMenu(null), capture(act))} onClose={() => setSnapMenu(null)} />}</Show>
 
       <Show when={typeMenu()} keyed>
         {(left) => (

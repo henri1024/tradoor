@@ -9,7 +9,7 @@
  * An estimate, and said so on the panel: the server spreads each rise in open
  * interest over an assumed mix of leverage (bins/server/src/liq_map.rs).
  */
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, lazy, onCleanup, Show } from 'solid-js';
 import { api, catalog, type LiqMap } from '../lib/api';
 import { ExchangeLogo, exchangeOfVenue } from '../lib/exchanges';
 import { formatPrice, formatTurnover, priceDecimals } from '../lib/format';
@@ -24,10 +24,13 @@ import { MarketButton } from './common';
 import { ChartMark } from '../components/ChartMark';
 import { Icon } from '../lib/icons';
 import { covered } from '../app/ui';
+import type { SnapAct } from '../lib/capture';
 import { focusOf, LiqHeat, topOf, type View } from './LiqHeat';
 import { watchPixels } from '../lib/pixel-size';
 import { palette, stepDecimals } from './flow-canvas';
 import { tl, tlf } from '../lib/i18n';
+
+const SnapshotMenu = lazy(() => import('../components/SnapshotMenu'));
 
 /** How often the map is asked for again: the server works it out once a minute. */
 const POLL_MS = 60_000;
@@ -373,8 +376,10 @@ export function LiqMapPanel(props: { panel: LiqMapPanelState }) {
   };
 
   let heatView: View | undefined;
-  /** A picture of the view as it stands, to the clipboard — or to a file when `save`. */
-  const capture = (save: boolean) => {
+  /** The camera, while its menu is open under it. */
+  const [snapMenu, setSnapMenu] = createSignal<HTMLElement | null>(null);
+  /** A picture of the view as it stands: copied, saved, opened, or passed on by link. */
+  const capture = (act: SnapAct) => {
     const hot = heated();
     const el = hot ? heatView?.host : host;
     if (!el || !(hot ? heat() : map())) return;
@@ -402,7 +407,8 @@ export function LiqMapPanel(props: { panel: LiqMapPanelState }) {
       mark: at && { x: at.x, y: at.y + extra },
     };
     const name = `tradoor ${coin()} ${what.toLowerCase()} ${window.toUpperCase()} ${formatFileTime(Date.now())}.png`;
-    void import('../lib/capture').then((m) => m.copyPicture(m.shoot(width, height + extra, hot ? heatView!.paint : paintKeyed), name, title, save));
+    const paint = hot ? heatView!.paint : paintKeyed;
+    void import('../lib/capture').then((m) => m.snapshot(act, { take: (wide) => m.shoot(wide, width, height + extra, paint), name, title }));
   };
 
   const workedAt = () => (heated() ? heat() : map())?.at;
@@ -459,10 +465,12 @@ export function LiqMapPanel(props: { panel: LiqMapPanelState }) {
         />
         <button
           class="tb"
-          data-tip="Copy a 4K picture of this panel — hold shift to save the file"
-          aria-label={tl('Copy a picture of this panel')}
+          data-tip="Snapshot of this panel"
+          aria-label={tl('Snapshot of this panel')}
+          aria-haspopup="menu"
           disabled={!(heated() ? heat() : map())}
-          onClick={(e) => capture(e.shiftKey)}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => (e.shiftKey ? capture('save') : setSnapMenu(snapMenu() ? null : e.currentTarget))}
         >
           <Icon name="camera" size={13} />
         </button>
@@ -488,6 +496,7 @@ export function LiqMapPanel(props: { panel: LiqMapPanelState }) {
           </label>
         </Show>
       </div>
+      <Show when={snapMenu()}>{(under) => <SnapshotMenu under={under()} onPick={(act) => (setSnapMenu(null), capture(act))} onClose={() => setSnapMenu(null)} />}</Show>
       <div class="liqmap-legend">
         <For each={allExchanges()}>
           {(st) => (

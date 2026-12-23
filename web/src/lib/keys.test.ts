@@ -23,9 +23,15 @@ Deno.test('a changed key does the action, and the one it had does nothing', () =
   assertEquals(actionOf('F2', { rect: 'F2' }), 'rect');
 });
 
-Deno.test('Shift with a key that has none of its own is that key', () => {
-  assertEquals(actionAt(press('KeyK', 'as'), {}), 'picture');
+Deno.test('a key the reader gave an action goes before an action that came with it', () => {
+  assertEquals(actionAt(press('KeyK', 'as'), {}), 'pictureSave');
   assertEquals(actionAt(press('KeyK', 'as'), { rect: 'alt+shift+KeyK' }), 'rect');
+  assertEquals(actionAt(press('KeyK', 'ca'), {}), 'pictureLink');
+});
+
+Deno.test('Shift with a key that has none of its own is that key', () => {
+  assertEquals(actionAt(press('KeyH', 'as'), {}), 'horizontal');
+  assertEquals(actionAt(press('KeyH', 'as'), { rect: 'alt+shift+KeyH' }), 'rect');
 });
 
 Deno.test('typing, and keys the page or the browser keeps, are refused', () => {

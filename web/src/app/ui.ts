@@ -2,6 +2,7 @@
 import { createSignal } from 'solid-js';
 import type { DrawingPoint, MagnetMode } from '../engine/protocol';
 import type { ChartKind, Drawing } from '../lib/api';
+import type { SnapAct } from '../lib/capture';
 import type { Style } from '../lib/drawing-style';
 import { readJson, readPref, writePref } from '../lib/prefs';
 
@@ -38,8 +39,8 @@ export interface ChartController {
   /** Undo or redo the last change to the drawings, or indicators taken off; false when there was none. */
   undo(): boolean;
   redo(): boolean;
-  /** Copy a picture of the chart, or save the file instead. */
-  capture(save: boolean): void;
+  /** A picture of the chart, copied, saved or passed on (lib/capture). */
+  capture(act: SnapAct): void;
   /** For the drawing rail: why drawing is off — the server out of reach — or null. */
   offline(): string | null;
   canUndo(): boolean;

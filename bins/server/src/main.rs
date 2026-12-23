@@ -58,6 +58,7 @@ mod research;
 mod session;
 mod showcase;
 mod signals;
+mod snapshots;
 mod span;
 mod telegram;
 mod trade_counts;

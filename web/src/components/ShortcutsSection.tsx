@@ -13,7 +13,9 @@ const PAGE: Record<string, string> = {
   reset: 'Reset the chart view',
   invert: 'Price scale upside down, and back',
   alone: 'This chart alone over the layout, and back',
-  picture: 'Copy a 4K picture of the chart (with Shift: save the file)',
+  picture: 'Copy a 4K picture of the chart',
+  pictureSave: 'Save a 4K picture of the chart',
+  pictureLink: 'Copy a link to a picture of the chart',
 };
 const LISTS = [{ name: 'Chart', kinds: Object.keys(PAGE) }, ...GROUPS];
 const nameOf = (action: string): string => tl(PAGE[action] ?? toolName(action));

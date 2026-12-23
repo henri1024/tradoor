@@ -553,6 +553,53 @@
     if ($('ms-fold').open && Date.now() - messagesRead > 5_000) void messages();
   });
 
+  // ---- pictures of charts shared by link: the newest, each taken down.
+  let picturesRead = 0;
+  async function pictures() {
+    picturesRead = Date.now();
+    const list = $('pc-list');
+    const res = await admin('/api/admin/snapshots').catch(() => null);
+    if (!res?.ok) {
+      list.replaceChildren(el('div', 'empty', res ? `The server answered ${res.status}.` : 'No answer from the server.'));
+      return;
+    }
+    const { snapshots: rows, count, bytes } = await res.json();
+    set('pc-summary', `${n(count)} ${count === 1 ? 'picture' : 'pictures'} shared by link · ${(bytes / 1e6).toFixed(1)} MB`);
+    if (!rows.length) {
+      list.replaceChildren(el('div', 'empty', 'No pictures yet.'));
+      return;
+    }
+    list.replaceChildren(
+      ...rows.map((s) => {
+        const box = el('div', 'pr-card');
+        const link = el('a');
+        link.href = s.path;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        const img = el('img');
+        img.src = s.image;
+        img.alt = '';
+        img.loading = 'lazy';
+        link.append(img);
+        const what = el('div', 'what');
+        what.append(el('div', 'name', s.name), el('div', 'nums', `${s.by ? `@${s.by}` : 'no username'} · ${when(s.at)}`));
+        const acts = el('div', 'acts');
+        const down = el('button', 'danger');
+        down.append(el('span', '', 'Take down'));
+        down.onclick = async () => {
+          if (!confirm(`Take down ${s.name}? Its link will show nothing.`)) return;
+          const r = await admin(`/api/admin/snapshots/${encodeURIComponent(s.id)}`, { method: 'DELETE' }).catch(() => null);
+          if (!r?.ok) alert(`Not done: the server answered ${r ? r.status : 'nothing'}.`);
+          void pictures();
+        };
+        acts.append(down);
+        box.append(link, what, acts);
+        return box;
+      }),
+    );
+  }
+  $('pc-refresh').addEventListener('click', () => void pictures());
+
   // ---- the announcement atop the app: what is up, put up anew, or taken down.
   let announced = false;
   async function announcement() {
@@ -886,7 +933,7 @@
   }
 
   // ---- the sections, one shown at a time, kept in the address's #.
-  const TABS = ['dashboard', 'scripts', 'alerts', 'messenger', 'sponsors', 'trading'];
+  const TABS = ['dashboard', 'scripts', 'alerts', 'messenger', 'pictures', 'sponsors', 'trading'];
   let tab = 'dashboard';
   function open(name) {
     tab = TABS.includes(name) ? name : 'dashboard';
@@ -898,6 +945,7 @@
     // A list is read only when its section is shown.
     if (key && tab === 'scripts' && Date.now() - scriptsRead > 5_000) void scripts();
     if (key && tab === 'alerts' && Date.now() - alertsRead > 5_000) void alerts();
+    if (key && tab === 'pictures' && Date.now() - picturesRead > 5_000) void pictures();
     if (key && tab === 'sponsors' && Date.now() - sponsorsRead > 5_000) void sponsors();
     if (key && tab === 'trading' && Date.now() - tradingRead > 5_000) void trading();
   }
@@ -937,6 +985,7 @@
     if (key && tab === 'scripts' && Date.now() - scriptsRead > 60_000) void scripts();
     if (key && tab === 'alerts' && Date.now() - alertsRead > 60_000) void alerts();
     if (key && tab === 'trading' && Date.now() - tradingRead > 60_000) void trading();
+    if (key && tab === 'pictures' && Date.now() - picturesRead > 60_000) void pictures();
     if (key && $('ms-fold').open && Date.now() - messagesRead > 15_000) void messages();
     if (document.visibilityState === 'visible') timer = setTimeout(read, EVERY_MS);
   }

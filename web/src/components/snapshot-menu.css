@@ -1,0 +1,23 @@
+.menu.snap-menu { min-width: min(232px, calc(100% - 8px)); max-width: calc(100% - 8px); padding: 4px 0; overflow-y: auto; }
+.menu.snap-menu .menu-head { padding: 6px 10px 4px; }
+.menu.snap-menu button { justify-content: flex-start; gap: 10px; height: 30px; padding: 0 10px; font-size: .75rem; }
+.menu.snap-menu button > svg { flex: none; color: var(--muted); }
+.menu.snap-menu button > svg:last-child { color: var(--dim); }
+.menu.snap-menu button:hover > svg { color: var(--primary); }
+.menu.snap-menu .what { flex: 1; }
+.menu.snap-menu .key { color: var(--dim); font-size: .625rem; }
+.menu.snap-menu hr { margin: 4px 0; }
+/* A finger has no keys to press, and wants the row taller. */
+@media (pointer: coarse) { .menu.snap-menu button { height: 40px; } .menu.snap-menu .key { display: none; } }
+/* Settings, Account: the pictures shared, a row each, scrolled past the first few. */
+.set-shared { display: flex; flex-direction: column; gap: 6px; padding: 10px 0; border-top: 1px solid var(--border); }
+.set-shared > b { color: var(--text); font-size: .75rem; }
+.set-shared .note { margin: 0; }
+.set-shared-list { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
+.set-shared-row { display: flex; align-items: center; gap: 10px; }
+.set-shared-row a { display: flex; flex: 1; align-items: center; gap: 10px; min-width: 0; color: var(--text); text-decoration: none; }
+.set-shared-row a:hover .who { color: var(--primary); }
+.set-shared-row img { flex: none; border: 1px solid var(--border); object-fit: cover; }
+.set-shared-row .btn { height: 23px; }
+.set-shared-row .btn > span { text-box: trim-both cap alphabetic; }
+.set-shared-row .who { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
