@@ -7,8 +7,8 @@
 //! picture is always somebody's, who can take it down (Settings, Account), as
 //! the owner of the site can. Each is a PNG or a JPEG under a megabyte, told by
 //! its first bytes and served as that and nothing else. The files are kept in
-//! the data folder, the newest `PER_ACCOUNT` of an account and `MOST_BYTES` of
-//! all; the oldest go first.
+//! the data folder for `KEPT_MS`, the newest `PER_ACCOUNT` of an account and
+//! `MOST_BYTES` of all; the oldest go first.
 use std::path::{Path as FilePath, PathBuf};
 
 use axum::body::Bytes;
@@ -27,6 +27,8 @@ use crate::limits::{self, Rate};
 pub const MAX_IMAGE: usize = 1 << 20;
 /// Links one account, and one address, may make: thirty an hour, after ten at once.
 const LINKS: Rate = Rate { name: "snapshots", per_min: 0.5, burst: 10.0 };
+/// How long a picture is kept: six months.
+const KEPT_MS: i64 = 183 * 86_400_000;
 /// Pictures kept of one account.
 const PER_ACCOUNT: i64 = 200;
 /// Pictures kept of everyone, in bytes: some ten thousand.
@@ -150,6 +152,30 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Query(q):
         }
     }
     Ok(Json(json!({ "id": id, "path": format!("/share/{id}") })).into_response())
+}
+
+/// Those past their time go, looked for once an hour.
+pub fn start(pool: deadpool_postgres::Pool, data_dir: &FilePath) {
+    let folder = data_dir.join("snapshots");
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(std::time::Duration::from_secs(3_600));
+        loop {
+            every.tick().await;
+            match expire(&pool, &folder, now_ms()).await {
+                Ok(0) => {}
+                Ok(gone) => tracing::info!(gone, "snapshots past their time removed"),
+                Err(e) => tracing::error!(error = %e, "removing old snapshots"),
+            }
+        }
+    });
+}
+
+async fn expire(pool: &deadpool_postgres::Pool, folder: &FilePath, now: i64) -> anyhow::Result<usize> {
+    let old = pool.get().await?.query("DELETE FROM snapshot WHERE created_at < $1 RETURNING id", &[&(now - KEPT_MS)]).await?;
+    let ids: Vec<String> = old.iter().map(|r| r.get(0)).collect();
+    let gone = ids.len();
+    remove(folder, ids).await;
+    Ok(gone)
 }
 
 fn listed(r: &tokio_postgres::Row) -> Value {

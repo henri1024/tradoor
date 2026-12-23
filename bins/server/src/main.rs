@@ -332,6 +332,7 @@ async fn main() -> anyhow::Result<()> {
             tape::start(&cli.data_dir);
             footprint::Footprint::start(work.clone(), doh.clone(), catalog.clone());
             settled::start(work.clone(), &cli.data_dir);
+            snapshots::start(work.clone(), &cli.data_dir);
             let heatmap = heatmap::Heatmap::start(work.clone(), doh.clone());
             depth::Recorder::start(work.clone(), heatmap, &doh)?;
             heatmap_history::start(work.clone(), doh.clone());

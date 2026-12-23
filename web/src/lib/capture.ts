@@ -179,7 +179,7 @@ function share(act: 'link' | 'x', snap: Snap): void {
     return;
   }
   const link = linked(snap);
-  const copied = () => toast({ tone: 'info', title: 'Link copied', body: 'Anyone who has it sees this picture. Take it down in Settings, Account.' }, 6_000);
+  const copied = () => toast({ tone: 'info', title: 'Link copied', body: 'Anyone who has it sees this picture, for six months. Take it down in Settings, Account.' }, 6_000);
   const write = canWrite() ? navigator.clipboard.write([new ClipboardItem({ 'text/plain': link.then((url) => new Blob([url], { type: 'text/plain' })) })]) : Promise.reject();
   write.then(copied, () => link.then((url) => toast({ tone: 'info', title: 'The link is ready', body: url, action: () => open(url, '_blank', 'noopener') }, 30_000), notMade));
 }

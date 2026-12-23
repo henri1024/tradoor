@@ -32,7 +32,7 @@ export default function SharedPictures() {
     <Show when={list().length}>
       <div class="set-shared">
         <b>{tl('Pictures shared by link')}</b>
-        <p class="note">{tl('Anyone with a link sees its picture. The newest 200 are kept.')}</p>
+        <p class="note">{tl('Anyone with a link sees its picture, for six months. The newest 200 are kept.')}</p>
         <Show when={error()}>{(e) => <span class="warn">▲ {e()}</span>}</Show>
         <div class="set-shared-list">
           <For each={list()}>
