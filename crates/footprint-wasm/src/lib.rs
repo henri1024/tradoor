@@ -2,17 +2,18 @@
 //! footprint worker (web/src/lib/fp-fold-worker.ts), the way
 //! web/src/lib/fp-fold.ts folds them: the same bars, rows and delta swings.
 //!
-//! The page hands over the server's answers as they came, the JSON's bytes
-//! (`/api/footprint`, a day of minutes each, some hundred thousand price levels),
-//! and they are read here as they are: no object is made in the browser for a
-//! level, which reading the JSON there and adding it up cost the most of.
+//! The page hands over the server's answers as they came: a day of bars each, packed
+//! (crates/codec/src/footprint.rs), whose minutes the server has added up already, some
+//! tens of thousands of price levels. No object is made in the browser for a level until
+//! the bars are folded: reading a day of minutes as JSON there cost the most of all.
 //!
 //! Like the Frost Script module, it imports nothing: bytes in, numbers out.
 //!
 //! ```text
 //! fp_clear()                         start again
 //! fp_alloc(len) -> ptr               room for an answer's bytes, then
-//! fp_add(ptr, len) -> tick           read: its tick, 0 when it names none, -1 when it is not one
+//! fp_add(ptr, len, from, to) -> tick read, the bars that start between the two: its tick, -1 when
+//!                                    it is not one
 //! fp_add_minutes(ptr, count, tick)   or minutes as numbers, `count` of them (a browser's own
 //!                                    recordings): time, levels, then price, bought, sold a level
 //! fp_free(ptr, len)
@@ -23,324 +24,40 @@
 //! ```
 use std::cell::RefCell;
 
+use tradoor_codec::footprint as packed;
+
 /// Rows a typical bar is sent at most when the chart fits them to its zoom (fp-fold.ts).
 const MAX_FINE_ROWS: f64 = 200.0;
 /// The widest bar, in ticks, that is added up here: past it, one bad print would ask
 /// for a great deal of memory, and the page's own fold does it instead.
 const MAX_SPAN: i64 = 1 << 22;
 
-/// The minutes read so far: when each starts, and where its levels lie in `levels`.
+/// The minutes read so far, or bars of a few minutes each: when each starts, and where
+/// its levels lie in `levels`.
 #[derive(Default)]
 pub struct Minutes {
     minutes: Vec<(f64, usize, usize)>,
     /// Price, bought, sold, a level after another.
     levels: Vec<f64>,
+    /// How far the delta of each went over and under its open, in coins then in dollars: for bars
+    /// alone, by their place in `minutes`. A minute's is its own delta, counted at its close.
+    swings: Vec<(usize, [f64; 4])>,
     tick: f64,
 }
 
-/// A JSON reader for the server's answers, skipping whatever it does not need.
-struct Reader<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-
-/// Exact powers of ten: a decimal of up to fifteen digits over one of these is the
-/// same double the page's own parser gives.
-const POWERS: [f64; 23] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22];
-
-fn power(e: i32) -> f64 {
-    let mut a = e.unsigned_abs() as usize;
-    let mut p = 1.0;
-    while a > 22 {
-        p *= 1e22;
-        a -= 22;
-    }
-    p * POWERS[a]
-}
-
-impl<'a> Reader<'a> {
-    fn space(&mut self) {
-        while self.b.get(self.i).is_some_and(|c| matches!(c, b' ' | b'\n' | b'\r' | b'\t')) {
-            self.i += 1;
-        }
-    }
-
-    fn eat(&mut self, c: u8) -> bool {
-        self.space();
-        let here = self.b.get(self.i) == Some(&c);
-        self.i += usize::from(here);
-        here
-    }
-
-    fn number(&mut self) -> Option<f64> {
-        self.space();
-        let b = self.b;
-        let negative = b.get(self.i) == Some(&b'-');
-        self.i += usize::from(negative);
-        // Digits as a whole number while it is exact, as a double past that: the same value either way.
-        let (mut whole, mut mantissa, mut scale, mut digits, mut dot) = (0u64, 0.0f64, 0i32, 0u32, false);
-        while let Some(&c) = b.get(self.i) {
-            if c.is_ascii_digit() {
-                let d = u64::from(c - b'0');
-                if digits < 19 {
-                    whole = whole * 10 + d;
-                } else {
-                    if digits == 19 {
-                        mantissa = whole as f64;
-                    }
-                    mantissa = mantissa * 10.0 + d as f64;
-                }
-                digits += 1;
-                scale -= i32::from(dot);
-            } else if c == b'.' && !dot {
-                dot = true;
-            } else {
-                break;
-            }
-            self.i += 1;
-        }
-        if digits == 0 {
-            return None;
-        }
-        if digits < 20 {
-            mantissa = whole as f64;
-        }
-        if matches!(b.get(self.i), Some(b'e' | b'E')) {
-            self.i += 1;
-            let minus = b.get(self.i) == Some(&b'-');
-            self.i += usize::from(minus || b.get(self.i) == Some(&b'+'));
-            let mut e = 0i32;
-            while let Some(&c @ b'0'..=b'9') = b.get(self.i) {
-                e = e.saturating_mul(10).saturating_add(i32::from(c - b'0'));
-                self.i += 1;
-            }
-            scale += if minus { -e } else { e };
-        }
-        let v = if scale < 0 { mantissa / power(scale) } else if scale > 0 { mantissa * power(scale) } else { mantissa };
-        Some(if negative { -v } else { v })
-    }
-
-    /// A minute's levels, `[[price, bought, sold], …]`, straight into `out`; a row of fewer is passed over.
-    /// The one loop most of the bytes go through: kept to a local index and a plain number reader.
-    fn rows(&mut self, out: &mut Vec<f64>) -> Option<()> {
-        let b = self.b;
-        let mut i = self.i;
-        let skip = |i: &mut usize| {
-            while *i < b.len() && matches!(b[*i], b' ' | b'\n' | b'\r' | b'\t') {
-                *i += 1;
-            }
-        };
-        let at = |i: &mut usize, c: u8| {
-            skip(i);
-            let here = *i < b.len() && b[*i] == c;
-            *i += usize::from(here);
-            here
-        };
-        if !at(&mut i, b'[') {
-            return None;
-        }
-        if !at(&mut i, b']') {
-            loop {
-                if !at(&mut i, b'[') {
-                    return None;
-                }
-                let mut row = [0.0; 3];
-                let mut n = 0;
-                if !at(&mut i, b']') {
-                    loop {
-                        skip(&mut i);
-                        let v = plain(b, &mut i).or_else(|| {
-                            // An exponent or a long figure: the full reader.
-                            self.i = i;
-                            let v = self.number();
-                            i = self.i;
-                            v
-                        })?;
-                        if n < 3 {
-                            row[n] = v;
-                        }
-                        n += 1;
-                        if at(&mut i, b']') {
-                            break;
-                        }
-                        if !at(&mut i, b',') {
-                            return None;
-                        }
-                    }
-                }
-                if n >= 3 {
-                    out.extend_from_slice(&row);
-                }
-                if at(&mut i, b']') {
-                    break;
-                }
-                if !at(&mut i, b',') {
-                    return None;
-                }
-            }
-        }
-        self.i = i;
-        Some(())
-    }
-
-    /// A string's text, escapes left as they are: only keys are read, and none has one.
-    fn string(&mut self) -> Option<&'a [u8]> {
-        if !self.eat(b'"') {
-            return None;
-        }
-        let start = self.i;
-        while let Some(&c) = self.b.get(self.i) {
-            self.i += 1;
-            match c {
-                b'"' => return Some(&self.b[start..self.i - 1]),
-                b'\\' => self.i += 1,
-                _ => {}
-            }
-        }
-        None
-    }
-
-    /// Any value, passed over.
-    fn skip(&mut self) -> Option<()> {
-        self.space();
-        match *self.b.get(self.i)? {
-            b'"' => self.string().map(|_| ()),
-            b'{' | b'[' => {
-                let mut depth = 0usize;
-                while let Some(&c) = self.b.get(self.i) {
-                    match c {
-                        b'"' => {
-                            self.string()?;
-                            continue;
-                        }
-                        b'{' | b'[' => depth += 1,
-                        b'}' | b']' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                self.i += 1;
-                                return Some(());
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.i += 1;
-                }
-                None
-            }
-            _ => {
-                while self.b.get(self.i).is_some_and(|c| !matches!(c, b',' | b'}' | b']')) {
-                    self.i += 1;
-                }
-                Some(())
-            }
-        }
-    }
-
-    /// An object's members, each handed to `member` with its key, which reads or skips the value.
-    fn object(&mut self, mut member: impl FnMut(&mut Self, &[u8]) -> Option<()>) -> Option<()> {
-        if !self.eat(b'{') {
-            return None;
-        }
-        if self.eat(b'}') {
-            return Some(());
-        }
-        loop {
-            let key = self.string()?;
-            if !self.eat(b':') {
-                return None;
-            }
-            member(self, key)?;
-            if self.eat(b'}') {
-                return Some(());
-            }
-            if !self.eat(b',') {
-                return None;
-            }
-        }
-    }
-
-    /// An array's items, each read by `item`.
-    fn array(&mut self, mut item: impl FnMut(&mut Self) -> Option<()>) -> Option<()> {
-        if !self.eat(b'[') {
-            return None;
-        }
-        if self.eat(b']') {
-            return Some(());
-        }
-        loop {
-            item(self)?;
-            if self.eat(b']') {
-                return Some(());
-            }
-            if !self.eat(b',') {
-                return None;
-            }
-        }
-    }
-}
-
-/// A plain decimal, `-12.345`, of at most fifteen digits: the most a double holds exactly, so it
-/// is the same double as the page's parser gives. `None`, with `i` where it was, for anything else.
-#[inline(always)]
-fn plain(b: &[u8], i: &mut usize) -> Option<f64> {
-    let mut j = *i;
-    let negative = j < b.len() && b[j] == b'-';
-    j += usize::from(negative);
-    let (mut whole, mut digits, mut decimals, mut dot) = (0u64, 0u32, 0usize, false);
-    while j < b.len() {
-        let c = b[j];
-        if c.is_ascii_digit() {
-            whole = whole * 10 + u64::from(c - b'0');
-            digits += 1;
-            decimals += usize::from(dot);
-        } else if c == b'.' && !dot {
-            dot = true;
-        } else {
-            break;
-        }
-        j += 1;
-    }
-    if digits == 0 || digits > 15 || (j < b.len() && matches!(b[j], b'e' | b'E')) {
-        return None;
-    }
-    *i = j;
-    let v = whole as f64 / POWERS[decimals];
-    Some(if negative { -v } else { v })
-}
-
 impl Minutes {
-    /// One answer's minutes added to those held. Its tick, 0 when it names none; `None` when it is no answer.
-    pub fn add(&mut self, bytes: &[u8]) -> Option<f64> {
-        // Some twenty bytes a number: room for them all at once, not grown as they come.
-        self.levels.reserve(bytes.len() / 20);
-        self.minutes.reserve(bytes.len() / 1_500);
-        let mut r = Reader { b: bytes, i: 0 };
-        let mut tick = 0.0;
-        let (minutes, levels) = (&mut self.minutes, &mut self.levels);
-        let mark = (minutes.len(), levels.len());
-        let read = r.object(|r, key| match key {
-            b"tick" => r.number().map(|t| tick = t),
-            b"bars" => r.array(|r| {
-                let (mut at, start) = (f64::NAN, levels.len());
-                r.object(|r, key| match key {
-                    b"at" => r.number().map(|v| at = v),
-                    b"levels" => r.rows(levels),
-                    _ => r.skip(),
-                })?;
-                if at.is_finite() {
-                    minutes.push((at, start / 3, (levels.len() - start) / 3));
-                } else {
-                    levels.truncate(start);
-                }
-                Some(())
-            }),
-            _ => r.skip(),
-        });
-        if read.is_none() {
-            // Half an answer is none: what it added goes.
-            self.minutes.truncate(mark.0);
-            self.levels.truncate(mark.1);
-            return None;
+    /// Of a day of bars as the server packs them, those that start from `from` to `to`: the others are not
+    /// shown, and the rows are fitted to what is. Its tick; `None`, adding nothing, when it is not whole.
+    pub fn add(&mut self, bytes: &[u8], from: f64, to: f64) -> Option<f64> {
+        let (tick, bars) = packed::unpack(bytes)?;
+        // Thousandths to coins, and to what a level's price makes of them, as the page has them.
+        let (coins, dollars) = (|v: u64| v as f64 / packed::SCALE, |v: u64| v as f64 * tick / packed::SCALE);
+        for bar in bars.iter().filter(|b| (from..=to).contains(&(b.at as f64))) {
+            self.swings.push((self.minutes.len(), [coins(bar.coins.up), coins(bar.coins.down), dollars(bar.dollars.up), dollars(bar.dollars.down)]));
+            self.minutes.push((bar.at as f64, self.levels.len() / 3, bar.levels.len()));
+            for &(level, bought, sold) in &bar.levels {
+                self.levels.extend_from_slice(&[level as f64 * tick, coins(bought), coins(sold)]);
+            }
         }
         if tick > 0.0 && self.tick <= 0.0 {
             self.tick = tick;
@@ -436,6 +153,11 @@ impl Minutes {
                         sums[slot] = (buy, sell);
                     }
                     net += (buy - sell) * if usd { price } else { 1.0 };
+                }
+                if let Ok(i) = self.swings.binary_search_by(|s| s.0.cmp(&m)) {
+                    let [up, down, up_usd, down_usd] = self.swings[i].1;
+                    max = max.max(delta + if usd { up_usd } else { up });
+                    min = min.min(delta - if usd { down_usd } else { down });
                 }
                 delta += net;
                 max = max.max(delta);
@@ -536,9 +258,9 @@ pub unsafe extern "C" fn fp_free(ptr: *mut u8, len: usize) {
 /// # Safety
 /// `ptr` holds `len` bytes the page wrote.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fp_add(ptr: *const u8, len: usize) -> f64 {
+pub unsafe extern "C" fn fp_add(ptr: *const u8, len: usize, from: f64, to: f64) -> f64 {
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    HELD.with_borrow_mut(|m| m.add(bytes)).unwrap_or(-1.0)
+    HELD.with_borrow_mut(|m| m.add(bytes, from, to)).unwrap_or(-1.0)
 }
 
 /// # Safety
@@ -582,11 +304,17 @@ mod tests {
         list
     }
 
+    /// Minutes as the page hands its own over: a time, then price, bought and sold a level.
+    fn minutes(tick: f64, list: &[(f64, &[[f64; 3]])]) -> Minutes {
+        let mut m = Minutes::default();
+        let flat: Vec<f64> = list.iter().flat_map(|(at, l)| [*at, l.len() as f64].into_iter().chain(l.iter().flatten().copied())).collect();
+        assert!(m.add_numbers(&flat, tick));
+        m
+    }
+
     #[test]
     fn minutes_fold_into_bars_with_their_rows_and_swings() {
-        let mut m = Minutes::default();
-        let tick = m.add(br#"{"bars":[{"at":60000,"levels":[[100.0,1.5,0.5],[101.0,0.25,1e-1]],"trades":3},{"at":0,"trades":1,"levels":[[100.0,1,0],[102.0,0,2.5]]}],"market":"x","tick":1.0}"#);
-        assert_eq!(tick, Some(1.0));
+        let m = minutes(1.0, &[(60_000.0, &[[100.0, 1.5, 0.5], [101.0, 0.25, 0.1]]), (0.0, &[[100.0, 1.0, 0.0], [102.0, 0.0, 2.5]])]);
         let out = m.fold(300_000.0, false, 0.0, None).unwrap();
         assert_eq!(&out[..4], &[1.0, 1.0, 1.0, 1.0], "grid, fitted, by, one bar");
         let b = bars(&out);
@@ -598,8 +326,7 @@ mod tests {
 
     #[test]
     fn rows_are_grouped_by_the_ticks_asked_for_and_dollars_weigh_the_row_price() {
-        let mut m = Minutes::default();
-        m.add(br#"{"tick":0.5,"bars":[{"at":0,"levels":[[10.0,1,0],[10.5,1,0],[11.0,0,1],[12.0,2,0]]}]}"#).unwrap();
+        let m = minutes(0.5, &[(0.0, &[[10.0, 1.0, 0.0], [10.5, 1.0, 0.0], [11.0, 0.0, 1.0], [12.0, 2.0, 0.0]])]);
         let out = m.fold(60_000.0, true, 4.0, None).unwrap();
         assert_eq!(&out[..4], &[2.0, 0.0, 4.0, 1.0]);
         // Steps 20, 21, 22, 24 by 4: rows 20 (10.0) and 24 (12.0).
@@ -607,12 +334,9 @@ mod tests {
     }
 
     #[test]
-    fn minutes_as_numbers_fold_as_the_json_does_and_a_given_grouping_is_kept() {
-        let mut a = Minutes::default();
-        a.add(br#"{"tick":1,"bars":[{"at":0,"levels":[[100.0,1,0],[103.0,0,2]]},{"at":60000,"levels":[[101.0,0.5,0.25]]}]}"#).unwrap();
+    fn a_grouping_given_is_kept_and_numbers_that_do_not_add_up_add_nothing() {
         let mut b = Minutes::default();
         assert!(b.add_numbers(&[0.0, 2.0, 100.0, 1.0, 0.0, 103.0, 0.0, 2.0, 60_000.0, 1.0, 101.0, 0.5, 0.25], 1.0));
-        assert_eq!(a.fold(300_000.0, false, 0.0, None), b.fold(300_000.0, false, 0.0, None));
         let out = b.fold(300_000.0, false, 0.0, Some(2)).unwrap();
         assert_eq!(&out[..3], &[2.0, 1.0, 2.0], "a grouping given is kept, the grid still fitted");
         assert_eq!(bars(&out)[0].1, vec![[100.0, 1.5, 0.25], [102.0, 0.0, 2.0]]);
@@ -620,15 +344,59 @@ mod tests {
         assert_eq!(b.minutes.len(), 2);
     }
 
+    /// Six minutes and the same six as two bars of three, folded alike: into those bars, into the
+    /// one bar over both, in coins and in dollars, each with the delta it reached inside.
+    #[test]
+    fn bars_the_server_added_up_fold_as_their_minutes_do() {
+        // A minute each: level (in ticks of a half), bought, sold, in thousandths.
+        let minutes_: [&[(i64, u64, u64)]; 6] = [&[(20, 1_500, 0)], &[(20, 0, 4_000), (23, 250, 0)], &[(19, 5_000, 0)], &[(30, 0, 9_000)], &[(21, 1, 2), (30, 500, 0)], &[(22, 12_000, 125)]];
+        let rows: Vec<Vec<[f64; 3]>> = minutes_.iter().map(|m| m.iter().map(|l| [l.0 as f64 * 0.5, l.1 as f64 / 1e3, l.2 as f64 / 1e3]).collect()).collect();
+        let a = minutes(0.5, &rows.iter().enumerate().map(|(i, l)| (i as f64 * 60_000.0, &l[..])).collect::<Vec<_>>());
+        // The deltas, by hand. Bar one: +1.5, -2.25, +2.75. Bar two: -9, -8.501, +3.374; in dollars
+        // at 10, 11.5, 9.5 and 15, 10.5, 11.
+        let bar = |at, coins: (u64, u64), dollars: (u64, u64), levels: &[(i64, u64, u64)]| packed::Bar {
+            at,
+            coins: packed::Swing { up: coins.0, down: coins.1 },
+            dollars: packed::Swing { up: dollars.0, down: dollars.1 },
+            levels: levels.to_vec(),
+        };
+        let bars_ = [
+            bar(0, (2_750, 2_250), (50_750, 44_250), &[(19, 5_000, 0), (20, 1_500, 4_000), (23, 250, 0)]),
+            bar(180_000, (3_374, 9_000), (6_229, 270_000), &[(21, 1, 2), (22, 12_000, 125), (30, 500, 9_000)]),
+        ];
+        let mut b = Minutes::default();
+        assert_eq!(b.add(&packed::pack(0.5, 180_000, &bars_), 0.0, 1e13), Some(0.5));
+        for (bar_ms, usd) in [(180_000.0, false), (360_000.0, false), (180_000.0, true), (360_000.0, true)] {
+            let (x, y) = (a.fold(bar_ms, usd, 0.0, None).unwrap(), b.fold(bar_ms, usd, 0.0, None).unwrap());
+            assert_eq!(x.len(), y.len());
+            assert!(x.iter().zip(&y).all(|(p, q)| (p - q).abs() < 1e-9), "{bar_ms} {usd}\n{x:?}\n{y:?}");
+        }
+        assert_eq!(b.add(&packed::pack(0.5, 180_000, &bars_)[..40], 0.0, 1e13), None);
+        assert_eq!(b.minutes.len(), 2, "half a day added nothing");
+    }
+
+    #[test]
+    fn bars_outside_the_span_asked_for_neither_show_nor_fit_the_rows() {
+        // A day of quiet bars with one before and one after them, each a thousand ticks tall.
+        let bar = |at: i64, top: i64| packed::Bar { at: at * 60_000, levels: vec![(100, 1_000, 0), (100 + top, 0, 1_000)], ..Default::default() };
+        let day = packed::pack(1.0, 60_000, &[bar(0, 1_000), bar(1, 9), bar(2, 9), bar(3, 1_000)]);
+        let mut m = Minutes::default();
+        assert_eq!(m.add(&day, 60_000.0, 120_000.0), Some(1.0));
+        let out = m.fold(60_000.0, false, 0.0, None).unwrap();
+        assert_eq!((out[0], bars(&out).iter().map(|b| b.0).collect::<Vec<_>>()), (1.0, vec![60_000.0, 120_000.0]));
+        let mut whole = Minutes::default();
+        whole.add(&day, 0.0, 1e13).unwrap();
+        assert_eq!(whole.fold(60_000.0, false, 0.0, None).unwrap()[0], 10.0, "with them the rows would be ten ticks");
+    }
+
     #[test]
     fn a_fitted_grid_joins_rows_past_two_hundred_and_bad_answers_add_nothing() {
-        let mut m = Minutes::default();
-        let levels: Vec<String> = (0..450).map(|i| format!("[{}.0,1,0]", 1000 + i)).collect();
-        m.add(format!(r#"{{"tick":1,"bars":[{{"at":0,"levels":[{}]}}]}}"#, levels.join(",")).as_bytes()).unwrap();
+        let levels: Vec<[f64; 3]> = (0..450).map(|i| [f64::from(1000 + i), 1.0, 0.0]).collect();
+        let mut m = minutes(1.0, &[(0.0, &levels)]);
         let out = m.fold(60_000.0, false, 0.0, None).unwrap();
         assert_eq!(out[2], 5.0, "450 rows: by 2 is 225, by 5 is 90");
-        assert_eq!(m.add(br#"{"tick":1,"bars":[{"at":5,"levels":[[1,2"#), None);
-        assert_eq!(m.minutes.len(), 1, "half an answer added nothing");
+        assert_eq!(m.add(br#"{"tick":1,"bars":[]}"#, 0.0, 1e13), None);
+        assert_eq!(m.minutes.len(), 1, "no day of bars added nothing");
         assert_eq!(coarser(1), 2);
         assert_eq!(coarser(20), 50);
         assert_eq!(coarser(50), 100);

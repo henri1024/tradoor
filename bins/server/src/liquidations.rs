@@ -397,6 +397,11 @@ impl Answer {
         Self { at: Instant::now(), plain: plain.into(), gzip: gzip.into(), brotli: brotli.into() }
     }
 
+    /// It as it is, not compressed.
+    pub(crate) fn plain(&self) -> &[u8] {
+        &self.plain
+    }
+
     /// What it takes to keep, its three forms together.
     pub(crate) fn bytes(&self) -> usize {
         self.plain.len() + self.gzip.len() + self.brotli.len()

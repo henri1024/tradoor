@@ -528,13 +528,15 @@ pub struct Ask {
     unit: Option<String>,
     /// Ticks a row covers, or 0 to fit the rows to the chart.
     ticks: Option<i64>,
+    /// The `mark` of the answer the chart holds: where every bar up to it is still the same, only those after are sent.
+    held: Option<String>,
 }
 
 /// A chart's history as last sent, by what it asked: every chart of a market at
 /// one bar asks the same of a minute, so one reading serves them all — and when
 /// it was last asked for, so one nobody wants any more goes.
 type Key = (String, i64, bool, i64, i64);
-type Slot = Arc<tokio::sync::Mutex<Option<Answer>>>;
+type Slot = Arc<tokio::sync::Mutex<Option<History>>>;
 struct Sent {
     used: std::time::Instant,
     /// What its answer takes, once there is one.
@@ -554,6 +556,72 @@ static READING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 /// How long one waits for its turn before it is told to ask again.
 const TURN: Duration = Duration::from_secs(20);
 
+/// A history as it is sent, and how a chart holding an earlier one is brought up to it.
+#[derive(Clone)]
+struct History {
+    answer: Answer,
+    /// What stands before the bars, without its closing of the head.
+    head: Arc<str>,
+    /// After each bar: its time, a digest of the head and every bar up to it, and where it ends in the answer.
+    marks: Arc<Vec<(i64, String, usize)>>,
+}
+
+/// Bars at the end of an answer its `mark` leaves out: the one under way, and the one before, whose
+/// last minutes may not be written yet. An archive's day replaces older ones too: the digest tells.
+const MOVING: usize = 2;
+
+impl History {
+    fn new(head: &Value, bars: &[(i64, Vec<u8>)]) -> Self {
+        let mut head = head.to_string();
+        head.pop();
+        let mut so_far = Sha256::new_with_prefix(&head);
+        let mut marks: Vec<(i64, String, usize)> = Vec::with_capacity(bars.len());
+        for (at, bar) in bars {
+            so_far.update(bar);
+            marks.push((*at, so_far.clone().finalize().iter().take(16).map(|b| format!("{b:02x}")).collect(), 0));
+        }
+        let mut body = Self::opening(&head, &marks, None);
+        for (i, (_, bar)) in bars.iter().enumerate() {
+            if i > 0 {
+                body.push(b',');
+            }
+            body.extend_from_slice(bar);
+            marks[i].2 = body.len();
+        }
+        body.extend_from_slice(b"]}");
+        Self { answer: Answer::new(body), head: head.into(), marks: Arc::new(marks) }
+    }
+
+    fn opening(head: &str, marks: &[(i64, String, usize)], after: Option<i64>) -> Vec<u8> {
+        let mark = marks.len().checked_sub(MOVING + 1).map(|i| format!("{}.{}", marks[i].0, marks[i].1));
+        let after = after.map(|t| format!(r#","after":{t}"#)).unwrap_or_default();
+        format!(r#"{head},"mark":{}{after},"bars":["#, json!(mark)).into_bytes()
+    }
+
+    /// Only the bars after the one `held` names, where everything up to it is as it was sent.
+    fn since(&self, held: &str) -> Option<Vec<u8>> {
+        let (at, digest) = held.split_once('.')?;
+        let at: i64 = at.parse().ok()?;
+        let (_, _, end) = self.marks.iter().find(|m| m.0 == at && m.1 == digest)?;
+        let mut body = Self::opening(&self.head, &self.marks, Some(at));
+        // The bars after it and what closes the answer, without the comma between.
+        let rest = &self.answer.plain()[*end..];
+        body.extend_from_slice(rest.strip_prefix(b",").unwrap_or(rest));
+        Some(body)
+    }
+
+    fn send(self, headers: &HeaderMap, held: Option<&str>) -> Response {
+        match held.and_then(|h| self.since(h)) {
+            Some(body) => ([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response(),
+            None => self.answer.send(headers),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.answer.bytes() + self.marks.len() * 80
+    }
+}
+
 /// Lets go of the histories longest unasked until what is left fits.
 fn trim(sent: &mut HashMap<Key, Sent>, most: usize, most_bytes: usize) {
     let mut bytes: usize = sent.values().map(|s| s.bytes).sum();
@@ -567,7 +635,9 @@ fn trim(sent: &mut HashMap<Key, Sent>, most: usize, most_bytes: usize) {
 /// span added up into bars, their levels grouped onto one grid — with each
 /// bar's most and least delta from its open — and the minutes since the
 /// newest hour, so the bar still forming is whole. A span reaching now, as an
-/// open chart asks, is read once a minute for everyone who asks it.
+/// open chart asks, is read once a minute for everyone who asks it; asked again
+/// with the `mark` of the answer before (`held`), it sends the bars since then,
+/// or all of them where any before has changed.
 pub async fn history(State(state): State<AppState>, headers: HeaderMap, Query(ask): Query<Ask>) -> ApiResult<Response> {
     let Some(tick) = tick_of(&ask.market) else {
         return Err(ApiError::bad_request("this server does not record that market's footprint"));
@@ -582,8 +652,8 @@ pub async fn history(State(state): State<AppState>, headers: HeaderMap, Query(as
     let ticks = ask.ticks.filter(|t| *t > 0).unwrap_or(0).min(1_000);
     let now = now_ms();
     if to < now - MINUTE {
-        let body = read(&state, &ask.market, tick, ask.bar, usd, ticks, from, to).await?;
-        return Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response());
+        let history = read(&state, &ask.market, tick, ask.bar, usd, ticks, from, to).await?;
+        return Ok(history.send(&headers, None));
     }
     let kept = || SENT.get_or_init(Default::default).lock().map_err(|_| ApiError(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "the history cache is poisoned".into()));
     let key: Key = (ask.market.clone(), ask.bar, usd, ticks, from);
@@ -597,29 +667,28 @@ pub async fn history(State(state): State<AppState>, headers: HeaderMap, Query(as
         slot
     };
     let mut held = slot.lock().await;
-    if let Some(answer) = held.as_ref().filter(|a| a.at.elapsed() < FRESH) {
-        return Ok(answer.clone().send(&headers));
+    if let Some(history) = held.as_ref().filter(|h| h.answer.at.elapsed() < FRESH) {
+        return Ok(history.clone().send(&headers, ask.held.as_deref()));
     }
-    let body = read(&state, &ask.market, tick, ask.bar, usd, ticks, from, now).await?;
-    let answer = Answer::new(body);
-    *held = Some(answer.clone());
+    let history = read(&state, &ask.market, tick, ask.bar, usd, ticks, from, now).await?;
+    *held = Some(history.clone());
     // Counted where it is still kept: let go of meanwhile, it is this answer's alone.
     let mut sent = kept()?;
     if let Some(s) = sent.get_mut(&key).filter(|s| Arc::ptr_eq(&s.slot, &slot)) {
-        s.bytes = answer.bytes();
+        s.bytes = history.bytes();
         trim(&mut sent, SENT_KEPT, SENT_BYTES);
     }
     drop(sent);
-    Ok(answer.send(&headers))
+    Ok(history.send(&headers, ask.held.as_deref()))
 }
 
 /// An hour as it is kept: its base, its levels, and its delta's swings.
 type HeldHour = (i64, Vec<u8>, [f64; 4]);
 
-/// The answer's JSON. Months of hours are a lot to unpack and add up, so all but
+/// The answer. Months of hours are a lot to unpack and add up, so all but
 /// the asking of the database is done off the threads that answer everyone else.
 #[allow(clippy::too_many_arguments)]
-async fn read(state: &AppState, market: &str, tick: f64, bar_ms: i64, usd: bool, ticks: i64, from: i64, to: i64) -> ApiResult<Vec<u8>> {
+async fn read(state: &AppState, market: &str, tick: f64, bar_ms: i64, usd: bool, ticks: i64, from: i64, to: i64) -> ApiResult<History> {
     let busy = || ApiError(axum::http::StatusCode::SERVICE_UNAVAILABLE, "many histories are being read just now: ask again in a moment".into());
     let _turn = tokio::time::timeout(TURN, READING.acquire()).await.map_err(|_| busy())?.map_err(|_| busy())?;
     let client = state.pool.get().await?;
@@ -654,11 +723,11 @@ async fn read(state: &AppState, market: &str, tick: f64, bar_ms: i64, usd: bool,
     let minutes: Vec<(i64, i64, Vec<u8>)> = minutes.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
     drop(client);
     let market = market.to_string();
-    aside(move || serde_json::to_vec(&folded(&market, tick, bar_ms, usd, ticks, &held, &minutes)).unwrap_or_default()).await
+    aside(move || folded(&market, tick, bar_ms, usd, ticks, &held, &minutes)).await
 }
 
 /// Hours, and the minutes since the last of them, added up into bars on one grid.
-fn folded(market: &str, tick: f64, bar_ms: i64, usd: bool, ticks: i64, held: &BTreeMap<i64, HeldHour>, minutes: &[(i64, i64, Vec<u8>)]) -> Value {
+fn folded(market: &str, tick: f64, bar_ms: i64, usd: bool, ticks: i64, held: &BTreeMap<i64, HeldHour>, minutes: &[(i64, i64, Vec<u8>)]) -> History {
     // Each bar: its levels in ticks, and its delta as it went — hours carry
     // their own swing, minutes are read one close at a time.
     let mut bars: BTreeMap<i64, Folded> = BTreeMap::new();
@@ -702,7 +771,7 @@ fn folded(market: &str, tick: f64, bar_ms: i64, usd: bool, ticks: i64, held: &BT
     } else {
         ticks
     };
-    let out: Vec<Value> = bars
+    let out: Vec<(i64, Vec<u8>)> = bars
         .iter()
         .map(|(at, bar)| {
             let mut rows: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
@@ -711,15 +780,16 @@ fn folded(market: &str, tick: f64, bar_ms: i64, usd: bool, ticks: i64, held: &BT
                 row.0 += buy;
                 row.1 += sell;
             }
-            json!({
+            let bar = json!({
                 "time": at,
                 "levels": rows.iter().map(|(level, (buy, sell))| json!([*level as f64 * tick, buy, sell])).collect::<Vec<_>>(),
                 "maxDelta": bar.max,
                 "minDelta": bar.min,
-            })
+            });
+            (*at, bar.to_string().into_bytes())
         })
         .collect();
-    json!({ "market": market, "tick": tick, "grid": by as f64 * tick, "fitted": fitted, "bars": out })
+    History::new(&json!({ "market": market, "tick": tick, "grid": by as f64 * tick, "fitted": fitted }), &out)
 }
 
 /// A bar being added up from hours and minutes.
@@ -751,7 +821,7 @@ fn coarser(by: i64) -> i64 {
 // ---------------------------------------------------------------- days
 
 /// `2026-01-01` as the UTC midnight it starts at.
-fn day_ms(day: &str) -> Option<i64> {
+pub(crate) fn day_ms(day: &str) -> Option<i64> {
     let mut parts = day.trim().split('-');
     let (y, m, d): (i32, u32, u32) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
     if parts.next().is_some() || !(1..=12).contains(&m) || d == 0 || d > days_in(y, m) {
@@ -901,6 +971,57 @@ mod tests {
         bar.swing(5.0, 0.0, 2.0);
         bar.swing(0.0, -6.0, -4.0);
         assert_eq!((bar.max, bar.min, bar.delta), (5.0, -4.0, -2.0));
+    }
+
+    /// What a chart holding `was` shows after it is sent `now`, asked for with its mark (web/src/lib/footprint.ts, `followHistory`).
+    fn brought_up(was: &History, now: &History) -> (bool, Value) {
+        let read = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
+        let old = read(was.answer.plain());
+        let Some(body) = old["mark"].as_str().and_then(|m| now.since(m)) else { return (false, read(now.answer.plain())) };
+        let mut new = read(&body);
+        let after = new["after"].as_i64().unwrap();
+        let mut bars: Vec<Value> = old["bars"].as_array().unwrap().iter().filter(|b| b["time"].as_i64().unwrap() <= after).cloned().collect();
+        bars.extend(new["bars"].as_array().unwrap().iter().cloned());
+        new["bars"] = Value::Array(bars);
+        new.as_object_mut().unwrap().remove("after");
+        (true, new)
+    }
+
+    #[test]
+    fn a_chart_sent_only_what_changed_shows_what_the_whole_would() {
+        let hours = |edit: &dyn Fn(i64) -> f64, n: i64| -> BTreeMap<i64, HeldHour> {
+            (0..n)
+                .map(|h| {
+                    let bar = Bar { levels: BTreeMap::from([(100 + h % 7, (edit(h), 0.25)), (103 + h % 3, (0.0, 1.5))]), trades: 2 };
+                    let (base, levels) = bar.pack();
+                    (h * HOUR, (base, levels, [1.0, -1.0, 100.0, -100.0]))
+                })
+                .collect()
+        };
+        let plain = |_: i64| 2.0;
+        let of = |held: &BTreeMap<i64, HeldHour>, ticks: i64| folded("a:B", 0.5, HOUR, false, ticks, held, &[]);
+        let whole = |h: &History| serde_json::from_slice::<Value>(h.answer.plain()).unwrap();
+        let was = of(&hours(&plain, 40), 0);
+        // The bar under way grown, and one more begun: the bars since, and the same chart.
+        let grown = of(&hours(&|h| if h >= 38 { 9.0 } else { 2.0 }, 41), 0);
+        assert!(brought_up(&was, &grown) == (true, whole(&grown)));
+        assert!(grown.since(whole(&was)["mark"].as_str().unwrap()).unwrap().len() < grown.answer.plain().len() / 5);
+        // Nothing new at all.
+        assert!(brought_up(&was, &was) == (true, whole(&was)));
+        // An hour long past replaced from the archive, one more put in, one gone, or other rows: all of it.
+        for now in [of(&hours(&|h| if h == 8 { 2.001 } else { 2.0 }, 40), 0), of(&hours(&plain, 40), 2), {
+            let mut one_less = hours(&plain, 40);
+            one_less.remove(&(5 * HOUR));
+            of(&one_less, 0)
+        }] {
+            assert!(whole(&now) != whole(&was) && brought_up(&was, &now) == (false, whole(&now)));
+        }
+        // Too short to have a bar that stands, and marks that are none.
+        assert_eq!(whole(&of(&hours(&plain, 2), 0))["mark"], Value::Null);
+        assert_eq!(whole(&of(&BTreeMap::new(), 0))["bars"], json!([]));
+        for mark in ["", ".", "0", "0.", "x.y", "999999999999999999999.00"] {
+            assert!(was.since(mark).is_none(), "{mark}");
+        }
     }
 
     #[test]

@@ -201,6 +201,7 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/flow/coins/{coin}", axum::routing::put(flow::follow_coin).delete(flow::unfollow_coin))
         .route("/flow/{market}", axum::routing::put(flow::watch))
         .route("/footprint", get(footprint::bars))
+        .route("/footprint/day", get(footprint::day))
         .route("/footprint/markets", get(footprint::recorded))
         .route("/footprint/history", get(footprint_history::history))
         .route("/seconds", get(seconds::bars))
@@ -278,11 +279,18 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .layer(middleware::from_fn_with_state(state.clone(), limits::middleware))
         .layer(CompressionLayer::new())
         .layer(middleware::from_fn(server_timing))
+        .with_state(state.clone());
+
+    // Beside the candles' files, worked out as they are asked for: held to the API's rates.
+    let bars = Router::new()
+        .route("/{venue}/{symbol}/{bar}/{file}", get(footprint::day_file))
+        .layer(middleware::from_fn_with_state(state.clone(), limits::middleware))
+        .layer(middleware::from_fn(server_timing))
         .with_state(state);
 
     let data = Router::new().fallback_service(ServeDir::new(data_dir)).layer(middleware::from_fn(cache_partitions));
 
-    let mut app = Router::new().nest("/api", api).nest("/data", data);
+    let mut app = Router::new().nest("/api", api).nest("/data/footprint-bars", bars).nest("/data", data);
     if let Some(web) = web_dir {
         // The build's own `.br` and `.gz` beside each file, sent as they are.
         let index = ServeFile::new(web.join("index.html")).precompressed_br().precompressed_gzip();

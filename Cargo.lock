@@ -2847,6 +2847,7 @@ version = "0.16.1"
 name = "tradoor-footprint-wasm"
 version = "0.16.1"
 dependencies = [
+ "tradoor-codec",
  "tradoor-core",
 ]
 

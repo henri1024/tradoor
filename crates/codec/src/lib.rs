@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod decimal;
+pub mod footprint;
 pub mod heat;
 #[cfg(feature = "manifest")]
 pub mod manifest;

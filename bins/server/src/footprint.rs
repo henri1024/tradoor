@@ -22,8 +22,10 @@ use futures_util::{SinkExt, StreamExt};
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::Digest;
 use tokio::time::{sleep, sleep_until, Instant};
 use tokio_tungstenite::tungstenite::Message;
+use tradoor_codec::footprint::{self as wire, Swing};
 use tradoor_codec::varint;
 use tradoor_store::now_ms;
 use tradoor_venues::{MarketRef, Venue};
@@ -67,7 +69,7 @@ const FLUSH: Duration = Duration::from_secs(10);
 /// Volumes are kept as thousandths of a coin: a varint of an integer packs far
 /// smaller than a float, and a thousandth of a coin is below any exchange's
 /// smallest trade.
-const SCALE: f64 = 1_000.0;
+const SCALE: f64 = tradoor_codec::footprint::SCALE;
 const RETRY_SECS: [u64; 5] = [1, 3, 5, 10, 30];
 const SILENCE: Duration = Duration::from_secs(90);
 const NO_TRADES: Duration = Duration::from_secs(150);
@@ -124,15 +126,18 @@ impl Bar {
 
 /// A packed minute read back: level, coins bought, coins sold.
 pub fn unpack(base: i64, bytes: &[u8]) -> Vec<(i64, f64, f64)> {
-    let mut out = Vec::new();
+    levels(base, bytes).map(|(level, buy, sell)| (level, buy as f64 / SCALE, sell as f64 / SCALE)).collect()
+}
+
+/// The same in the whole numbers it is stored in: thousandths of a coin.
+fn levels(base: i64, bytes: &[u8]) -> impl Iterator<Item = (i64, u64, u64)> + '_ {
     let mut reader = varint::Reader::new(bytes);
     let mut level = base;
-    while !reader.is_empty() {
-        let (Some(gap), Some(buy), Some(sell)) = (reader.u(), reader.u(), reader.u()) else { break };
+    std::iter::from_fn(move || {
+        let (gap, buy, sell) = (reader.u()?, reader.u()?, reader.u()?);
         level += gap as i64;
-        out.push((level, buy as f64 / SCALE, sell as f64 / SCALE));
-    }
-    out
+        Some((level, buy, sell))
+    })
 }
 
 pub struct Footprint {
@@ -362,6 +367,136 @@ pub struct Ask {
     to: i64,
 }
 
+/// Bar lengths a day is added up into, in minutes: a chart takes the longest its own
+/// bars are made of (web/src/lib/footprint.ts, `PACKED`), so each is worked out alike for all.
+const BARS: [i64; 7] = [1, 2, 3, 5, 10, 15, 30];
+/// Days added up at once, whoever asks, and how long one waits for its turn.
+static ADDING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+const TURN: Duration = Duration::from_secs(20);
+const MINUTE: i64 = 60_000;
+const DAY: i64 = 24 * 60 * MINUTE;
+
+#[derive(Deserialize)]
+pub struct DayAsk {
+    market: String,
+    bar: i64,
+    day: String,
+}
+
+/// `GET /api/footprint/day?market=&bar=&day=`: a UTC day's minutes added up into bars of
+/// `bar` minutes, packed (crates/codec/src/footprint.rs) — a fifth of what the minutes
+/// take as JSON, at fifteen a bar. The day under way comes as far as it has got.
+pub async fn day(State(state): State<AppState>, headers: axum::http::HeaderMap, Query(ask): Query<DayAsk>) -> ApiResult<axum::response::Response> {
+    day_of(&state, &headers, ask.market, ask.bar, &ask.day).await
+}
+
+/// `GET /data/footprint-bars/{venue}/{symbol}/{bar}m/{day}.tfb.gz`: the same, for a day settled,
+/// at an address the edge keeps a copy of as it does the candles' files.
+pub async fn day_file(State(state): State<AppState>, headers: axum::http::HeaderMap, axum::extract::Path((venue, symbol, bar, file)): axum::extract::Path<(String, String, String, String)>) -> ApiResult<axum::response::Response> {
+    let (Some(bar), Some(day)) = (bar.strip_suffix('m').and_then(|b| b.parse().ok()), file.strip_suffix(".tfb.gz")) else {
+        return Err(ApiError(axum::http::StatusCode::NOT_FOUND, "no such file".into()));
+    };
+    let mut res = day_of(&state, &headers, format!("{venue}:{symbol}"), bar, day).await.into_response();
+    // A refusal is of this moment, and no edge is to keep it as the day.
+    if res.status().is_client_error() || res.status().is_server_error() {
+        res.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    }
+    Ok(res)
+}
+
+async fn day_of(state: &AppState, headers: &axum::http::HeaderMap, market: String, bar: i64, day: &str) -> ApiResult<axum::response::Response> {
+    use axum::http::header;
+    let Some(tick) = tick_of(&market) else {
+        return Err(ApiError::bad_request("this server does not record that market's footprint"));
+    };
+    if !BARS.contains(&bar) {
+        return Err(ApiError::bad_request(format!("a bar is one of {BARS:?} minutes")));
+    }
+    let now = now_ms();
+    let Some(from) = crate::footprint_history::day_ms(day).filter(|d| *d <= now) else {
+        return Err(ApiError::bad_request("a day is 2026-01-01, and has begun"));
+    };
+    let busy = || ApiError(axum::http::StatusCode::SERVICE_UNAVAILABLE, "many days are being added up just now: ask again in a moment".into());
+    let _turn = tokio::time::timeout(TURN, ADDING.acquire()).await.map_err(|_| busy())?.map_err(|_| busy())?;
+    let to = from + DAY - MINUTE;
+    let client = state.pool.get().await?;
+    let rows = client.query("SELECT minute, base, levels FROM footprint_minute WHERE market = $1 AND minute >= $2 AND minute <= $3 ORDER BY minute", &[&market, &from, &to]).await?;
+    drop(client);
+    let (body, settled) = aside(move || {
+        use std::io::Write;
+        // The settled minutes from their file, the database's over them.
+        let mut minutes: BTreeMap<i64, (i64, Vec<u8>)> = BTreeMap::new();
+        for (at, bytes) in crate::settled::get().map(|s| s.footprint_minutes.read(&market, from, to)).unwrap_or_default() {
+            if let Some((_, base, _, levels)) = crate::settled::unpack_minute(&bytes) {
+                minutes.insert(at, (base, levels.to_vec()));
+            }
+        }
+        let settled = stands(from, now, !minutes.is_empty(), rows.len());
+        for r in &rows {
+            minutes.insert(r.get(0), (r.get(1), r.get(2)));
+        }
+        let length = bar * MINUTE;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+        gz.write_all(&wire::pack(tick, length, &added(length, &minutes))).and_then(|()| gz.finish()).map(|body| (body, settled))
+    })
+    .await?
+    .map_err(|e| ApiError(axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("packing a day: {e}")))?;
+    // One not settled is asked about each time, and sent again only where it has changed.
+    let tag = format!("\"{}\"", sha2::Sha256::digest(&body).iter().take(16).map(|b| format!("{b:02x}")).collect::<String>());
+    let kept = [(header::CACHE_CONTROL, if settled { "public, max-age=86400" } else { "no-cache" }), (header::ETAG, tag.as_str())];
+    let held = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim().trim_start_matches("W/") == tag));
+    if held {
+        return Ok((axum::http::StatusCode::NOT_MODIFIED, kept).into_response());
+    }
+    Ok((kept, [(header::CONTENT_TYPE, "application/octet-stream"), (header::CONTENT_ENCODING, "gzip")], body).into_response())
+}
+
+/// Whether a day will never change again, so a copy of it may be kept: long enough over that no
+/// read-back reaches it (footprint_lighter goes a day back from a restart, and takes hours), and
+/// every minute of it in its settled file, with none left in the database. A day whose file could
+/// not be read has none, and is asked for again.
+fn stands(from: i64, now: i64, filed: bool, in_database: usize) -> bool {
+    now - (from + DAY) >= 2 * DAY && filed && in_database == 0
+}
+
+/// Minutes added up into bars of `length` ms, each with how far its delta went at their closes.
+fn added(length: i64, minutes: &BTreeMap<i64, (i64, Vec<u8>)>) -> Vec<wire::Bar> {
+    let mut bars: Vec<wire::Bar> = Vec::new();
+    let mut held: BTreeMap<i64, (u64, u64)> = BTreeMap::new();
+    let (mut coins, mut dollars) = (0i64, 0i64);
+    let close = |bar: Option<&mut wire::Bar>, held: &mut BTreeMap<i64, (u64, u64)>| {
+        if let Some(bar) = bar {
+            bar.levels = std::mem::take(held).into_iter().map(|(level, (buy, sell))| (level, buy, sell)).collect();
+        }
+    };
+    let went = |swing: &mut Swing, delta: i64| {
+        swing.up = swing.up.max(delta.max(0) as u64);
+        swing.down = swing.down.max(delta.min(0).unsigned_abs());
+    };
+    for (at, (base, bytes)) in minutes {
+        let at = at.div_euclid(length) * length;
+        if bars.last().is_none_or(|b| b.at != at) {
+            close(bars.last_mut(), &mut held);
+            bars.push(wire::Bar { at, ..Default::default() });
+            (coins, dollars) = (0, 0);
+        }
+        for (level, buy, sell) in levels(*base, bytes) {
+            let row = held.entry(level).or_insert((0, 0));
+            row.0 += buy;
+            row.1 += sell;
+            let net = buy as i64 - sell as i64;
+            coins += net;
+            dollars = dollars.saturating_add(net.saturating_mul(level));
+        }
+        if let Some(bar) = bars.last_mut() {
+            went(&mut bar.coins, coins);
+            went(&mut bar.dollars, dollars);
+        }
+    }
+    close(bars.last_mut(), &mut held);
+    bars
+}
+
 /// `GET /api/footprint?market=&from=&to=`: the minutes in that span, each as
 /// its levels — price, coins bought, coins sold.
 pub async fn bars(State(state): State<AppState>, Query(ask): Query<Ask>) -> ApiResult<axum::response::Response> {
@@ -428,6 +563,46 @@ mod tests {
 
     fn print<'a>(symbol: &'a str, price: f64, qty: f64, buy: bool) -> Print<'a> {
         Print { symbol, price, qty, buy, at: 0 }
+    }
+
+    #[test]
+    fn minutes_are_added_up_into_bars_with_the_delta_they_reached() {
+        let minute = |rows: &[(i64, f64, f64)]| {
+            let bar = Bar { levels: rows.iter().map(|&(level, buy, sell)| (level, (buy, sell))).collect(), trades: 1 };
+            bar.pack()
+        };
+        let minutes = BTreeMap::from([
+            (0, minute(&[(100, 1.5, 0.0)])),
+            (MINUTE, minute(&[(100, 0.0, 4.0), (103, 0.25, 0.0)])),
+            (2 * MINUTE, minute(&[(99, 5.0, 0.0)])),
+            // A bar with nothing in it is passed over; one whose last minutes are missing is what it has.
+            (15 * MINUTE, minute(&[(120, 0.0, 9.0)])),
+        ]);
+        let bars = added(5 * MINUTE, &minutes);
+        assert_eq!(
+            bars,
+            vec![
+                wire::Bar {
+                    at: 0,
+                    // +1.5, then -2.25, then +2.75, and each at its price.
+                    coins: Swing { up: 2_750, down: 2_250 },
+                    dollars: Swing { up: 270_750, down: 224_250 },
+                    levels: vec![(99, 5_000, 0), (100, 1_500, 4_000), (103, 250, 0)],
+                },
+                wire::Bar { at: 15 * MINUTE, coins: Swing { up: 0, down: 9_000 }, dollars: Swing { up: 0, down: 1_080_000 }, levels: vec![(120, 0, 9_000)] },
+            ]
+        );
+        assert_eq!(added(MINUTE, &minutes).len(), 4, "a minute a bar is the minutes");
+        assert_eq!(added(MINUTE, &BTreeMap::new()), vec![]);
+    }
+
+    #[test]
+    fn a_day_is_kept_only_once_nothing_more_can_be_written_into_it() {
+        assert!(!stands(0, DAY / 2, true, 0), "under way");
+        assert!(!stands(0, 3 * DAY - 1, true, 0), "a read-back may still reach it");
+        assert!(!stands(0, 3 * DAY, true, 1), "a minute not filed yet");
+        assert!(!stands(0, 3 * DAY, false, 0), "no file, or one that could not be read");
+        assert!(stands(0, 3 * DAY, true, 0));
     }
 
     #[test]

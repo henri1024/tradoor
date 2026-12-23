@@ -546,6 +546,20 @@ level, then each level as the gap from the one before it and the two volumes,
 as varints of thousandths of a coin. A busy minute of BTC packs into some 130
 bytes where a row per level would be forty rows and ten times the bytes.
 
+A chart of minutes asks for its days one at a time, the minutes already added
+up into the longest bars its own are made of — 1, 2, 3, 5, 10, 15 or 30
+minutes — and packed (`crates/codec/src/footprint.rs`, read in the page by
+`crates/footprint-wasm`): a sixth to a half of what the minutes take as JSON,
+and the same figures to the thousandth of a coin they are stored in. A day is
+kept by the browser and the edge only once it is settled, two days over with
+every minute of it in its file (`/data/footprint-bars/{venue}/{symbol}/{bar}m/{day}.tfb.gz`);
+until then (`/api/footprint/day?market&bar&day`) it is asked about each time and
+sent again only where it changed. Where neither can be read the page falls back
+to the minutes. Bars of hours come from `/api/footprint/history`, whose answer
+carries a `mark`: a digest of every bar but the last two. An open chart sends it
+back each minute (`held`) and gets only the bars after it while all before are
+as they were, or the whole again where one has changed, as an archive's day does.
+
 The chart folds those minutes into its own bars and groups them onto ONE price
 grid for the screen, since a row that does not line up with its neighbour has
 nothing to compare against. A level reads as Split (the two sides apart),

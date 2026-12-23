@@ -1,14 +1,14 @@
 /**
- * A footprint chart's days of minutes, read and folded away from the page: the
- * download's JSON, megabytes of it, and the adding up held the page still for
+ * A footprint chart's days, read and folded away from the page: reading the
+ * minutes as JSON, megabytes of it, and adding them up held the page still for
  * a quarter to three quarters of a second as a chart of minutes opened, and
  * every time it read them again. The page hands over the requests and gets
  * back the bars (footprint.ts, `fetchFootprint`).
  *
- * The bytes go as they came into a module of Rust (crates/footprint-wasm),
- * which reads and folds them some five times faster than parsing the JSON
- * here and folding it in fp-fold.ts, with the same bars to the last digit;
- * where the module cannot load or fold, fp-fold.ts does it, as it did before.
+ * The bytes go as they came into a module of Rust (crates/footprint-wasm):
+ * days the server has added up and packed. Where the module cannot load or
+ * fold, or such a day cannot be read, the minutes are asked for as JSON, which
+ * fp-fold.ts folds into the same bars.
  */
 import foldUrl from '../wasm/footprint/footprint.wasm?url';
 import { foldMinutes, type Minute } from './fp-fold';
@@ -17,16 +17,17 @@ import { read } from './read';
 import { errorText } from './error-text';
 import { loadWasm } from './wasm-load';
 
-/** The server's minutes, by the requests that read them; or a browser's own recordings, as numbers
+/** The server's days, by the requests that read them, `plain` the same as minutes, and the bars wanted of them, that start
+ *  from `from` to `to`; or a browser's own recordings, as numbers
  *  (fp-recorder.ts): a minute's time, its count of levels, then price, bought and sold a level. */
-export type FoldAsk = { id: number; barMs: number; settings: Settings; by?: number } & ({ paths: string[]; headers: Record<string, string> } | { minutes: Float64Array; tick: number });
+export type FoldAsk = { id: number; barMs: number; settings: Settings; by?: number } & ({ paths: string[]; plain: string[]; from: number; to: number; headers: Record<string, string> } | { minutes: Float64Array; tick: number });
 
 interface Fold {
   memory: WebAssembly.Memory;
   fp_clear(): void;
   fp_alloc(len: number): number;
   fp_free(ptr: number, len: number): void;
-  fp_add(ptr: number, len: number): number;
+  fp_add(ptr: number, len: number, from: number, to: number): number;
   fp_add_minutes(ptr: number, count: number, tick: number): number;
   fp_fold(barMs: number, usd: number, ticks: number, by: number): number;
   fp_out(): number;
@@ -38,7 +39,7 @@ const loaded = (): Promise<Fold | null> =>
     .catch(() => null));
 
 /** The answers folded by the module: null where it cannot. Run whole, with no wait inside, so two asks never mix. */
-function folded(x: Fold, given: Uint8Array[] | { minutes: Float64Array; tick: number }, barMs: number, settings: Settings, by = 0): (Footprint & { by: number }) | null {
+function folded(x: Fold, given: { days: Uint8Array[]; from: number; to: number } | { minutes: Float64Array; tick: number }, barMs: number, settings: Settings, by = 0): (Footprint & { by: number }) | null {
   x.fp_clear();
   if ('minutes' in given) {
     const bytes = given.minutes.length * 8;
@@ -48,10 +49,11 @@ function folded(x: Fold, given: Uint8Array[] | { minutes: Float64Array; tick: nu
     x.fp_free(p, bytes);
     if (!ok) return null;
   }
-  for (const bytes of 'minutes' in given ? [] : given) {
+  for (const bytes of 'days' in given ? given.days : []) {
+    const { from, to } = given as { from: number; to: number };
     const p = x.fp_alloc(bytes.length);
     new Uint8Array(x.memory.buffer, p, bytes.length).set(bytes);
-    const tick = x.fp_add(p, bytes.length);
+    const tick = x.fp_add(p, bytes.length, from, to);
     x.fp_free(p, bytes.length);
     if (tick < 0) return null;
   }
@@ -84,6 +86,15 @@ function minutesOf(f: Float64Array): Minute[] {
   return out;
 }
 
+const answers = (paths: string[], headers: Record<string, string>): Promise<Uint8Array[]> =>
+  Promise.all(
+    paths.map(async (path) => {
+      const res = await read(path, headers);
+      if (res.status >= 400) throw new Error(`no footprint (${res.status})`);
+      return new Uint8Array(await res.arrayBuffer());
+    }),
+  );
+
 self.onmessage = async (e: MessageEvent<FoldAsk>) => {
   const ask = e.data;
   const { id, barMs, settings, by } = ask;
@@ -94,20 +105,14 @@ self.onmessage = async (e: MessageEvent<FoldAsk>) => {
       self.postMessage({ id, fp });
       return;
     }
-    const answers = await Promise.all(
-      ask.paths.map(async (path) => {
-        const res = await read(path, ask.headers);
-        if (res.status >= 400) throw new Error(`no footprint (${res.status})`);
-        return new Uint8Array(await res.arrayBuffer());
-      }),
-    );
     const x = await loaded();
-    let fp = x ? folded(x, answers, barMs, settings, by) : null;
+    // Both ways in turn: the packed days need the module, and the minutes do without.
+    let fp = x && (await answers(ask.paths, ask.headers).then((days) => folded(x, { days, from: ask.from, to: ask.to }, barMs, settings, by), () => null));
     if (!fp) {
       const decoder = new TextDecoder();
-      const parsed = answers.map((b) => JSON.parse(decoder.decode(b)) as { tick: number; bars: Minute[] });
+      const parsed = (await answers(ask.plain, ask.headers)).map((b) => JSON.parse(decoder.decode(b)) as { tick: number; bars: Minute[] });
       const tick = parsed.find((a) => a.tick > 0)?.tick ?? 1;
-      fp = foldMinutes(parsed.flatMap((a) => a.bars), tick, barMs, settings);
+      fp = foldMinutes(parsed.flatMap((a) => a.bars), tick, barMs, settings, by);
     }
     self.postMessage({ id, fp });
   } catch (err) {

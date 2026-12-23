@@ -1,6 +1,6 @@
 [package]
 name = "tradoor-footprint-wasm"
-description = "A footprint chart's days of minutes, read from the server's JSON bytes and folded into bars, for the browser's footprint worker: no imports."
+description = "A footprint chart's days of minutes, read from the server's bytes and folded into bars, for the browser's footprint worker: no imports."
 version.workspace = true
 license.workspace = true
 edition.workspace = true
@@ -10,4 +10,5 @@ rust-version.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+tradoor-codec.workspace = true
 tradoor-core.workspace = true

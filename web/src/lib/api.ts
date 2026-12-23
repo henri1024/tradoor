@@ -865,7 +865,8 @@ export const api = {
   },
 
   /** Hours of history added up into bars of `bar` ms by the server, on one grid
-   *  of rows — `ticks` of them a row, or 0 to fit — with each bar's delta extremes. */
+   *  of rows — `ticks` of them a row, or 0 to fit — with each bar's delta extremes.
+   *  `held` is the last answer's `mark`: only the bars `after` it come where all before them stand. */
   async footprintHistory(
     market: string,
     from: number,
@@ -873,9 +874,10 @@ export const api = {
     bar: number,
     unit: 'coins' | 'usd',
     ticks: number,
-  ): Promise<{ grid: number; fitted: boolean; bars: { time: number; levels: [number, number, number][]; maxDelta: number; minDelta: number }[] }> {
-    const { status, body } = await request<{ grid: number; fitted: boolean; bars: { time: number; levels: [number, number, number][]; maxDelta: number; minDelta: number }[] }>(
-      `/api/footprint/history?market=${encodeURIComponent(market)}&from=${Math.round(from)}&to=${Math.round(to)}&bar=${Math.round(bar)}&unit=${unit}&ticks=${Math.max(0, Math.round(ticks))}`,
+    held?: string | null,
+  ): Promise<{ grid: number; fitted: boolean; mark?: string | null; after?: number; bars: { time: number; levels: [number, number, number][]; maxDelta: number; minDelta: number }[] }> {
+    const { status, body } = await request<{ grid: number; fitted: boolean; mark?: string | null; after?: number; bars: { time: number; levels: [number, number, number][]; maxDelta: number; minDelta: number }[] }>(
+      `/api/footprint/history?market=${encodeURIComponent(market)}&from=${Math.round(from)}&to=${Math.round(to)}&bar=${Math.round(bar)}&unit=${unit}&ticks=${Math.max(0, Math.round(ticks))}${held ? `&held=${held}` : ''}`,
     );
     if (status >= 400 || !body) throw new ApiError(status, `no footprint history for ${market}`);
     return body;

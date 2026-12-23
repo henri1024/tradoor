@@ -46,6 +46,26 @@ export { recordedMarkets } from './fp-settings';
  *  the hours it keeps for good — months of them, where minutes go after one. */
 export const fromHours = (barMs: number): boolean => barMs >= 3_600_000 && barMs % 3_600_000 === 0 && 86_400_000 % barMs === 0;
 
+/** The bars a day of minutes is added up into by the server (footprint.rs, `BARS`), in minutes, longest first. */
+const PACKED = [30, 15, 10, 5, 3, 2, 1];
+const DAY = 86_400_000;
+
+/**
+ * The UTC days from `from` to `to`, each as the longest bars the server adds up that `barMs` is made
+ * of: seven minutes of ones, an hour and a half of thirties. A day settled changes no more and is asked
+ * for beside the candles' files, where the browser and the edge keep a copy. The latest are asked of the
+ * server each time: a minute may still be written into them, up to a day and some hours late.
+ */
+export function dayPaths(market: string, barMs: number, from: number, to: number, now: number): string[] {
+  const bar = PACKED.find((m) => barMs % (m * 60_000) === 0) ?? 1;
+  const out: string[] = [];
+  for (let at = Math.floor(from / DAY) * DAY; at <= to; at += DAY) {
+    const day = new Date(at).toISOString().slice(0, 10);
+    out.push(now - (at + DAY) > 2 * DAY ? `/data/footprint-bars/${market.replace(':', '/')}/${bar}m/${day}.tfb.gz` : `/api/footprint/day?market=${encodeURIComponent(market)}&bar=${bar}&day=${day}`);
+  }
+  return out;
+}
+
 /** Minutes one request may carry; a longer range is asked for in pages. */
 const PAGE_MINUTES = 1_440;
 /** Pages one fetch will ask for: a week of minutes, which is plenty of screen. */
@@ -56,19 +76,25 @@ const MAX_PAGES = 7;
  * onto one price grid — the same for every bar, so a level reads straight
  * across the screen rather than each bar keeping a grid of its own.
  *
- * The server hands out a day of minutes at a time, so a longer range is asked
- * for in pages: a chart of fifteen-minute bars covers a day in a screenful.
+ * The server hands out a day at a time, its minutes added up into the chart's
+ * bars, or into shorter ones they are made of (`dayPaths`).
  */
 export async function fetchFootprint(market: string, barMs: number, from: number, to: number, settings: Settings = { ticks: 0, unit: 'coins' }, maxPages = MAX_PAGES, by?: number): Promise<Footprint> {
   // The server's answer is the footprint as the chart takes it.
   if (fromHours(barMs)) return api.footprintHistory(market, from, to, barMs, settings.unit, settings.ticks);
-  const spans: [number, number][] = [];
   const page = PAGE_MINUTES * 60_000;
-  for (let start = Math.max(from, to - maxPages * page); start < to; start += page) spans.push([start, Math.min(start + page - 1, to)]);
+  // From the start of a bar, or the first shown would be a part of itself; and of a minute, or the one
+  // two pages meet in would be in both, and counted twice.
+  const step = Math.max(barMs, 60_000);
+  const first = Math.floor(Math.max(from, to - maxPages * page) / step) * step;
+  const spans: [number, number][] = [];
+  for (let start = first; start < to; start += page) spans.push([start, Math.min(start + page - 1, to)]);
   // Read and folded in a worker of its own, so the page does not stop for it; here only where none can start.
-  const paths = spans.map(([a, b]) => `/api/footprint?market=${encodeURIComponent(market)}&from=${Math.round(a)}&to=${Math.round(b)}`);
+  // Days the server has added up, or, where they cannot be read, the minutes themselves.
+  const plain = spans.map(([a, b]) => `/api/footprint?market=${encodeURIComponent(market)}&from=${Math.round(a)}&to=${Math.round(b)}`);
+  const paths = dayPaths(market, barMs, first, to, Date.now());
   // `by`: onto the rows of bars already shown, rather than a grid fitted afresh.
-  const off = foldAway({ paths, by }, barMs, settings);
+  const off = foldAway({ paths, plain, from: first, to, by }, barMs, settings);
   if (off) {
     try {
       return await off;
@@ -79,6 +105,22 @@ export async function fetchFootprint(market: string, barMs: number, from: number
   const answers = await Promise.all(spans.map(([a, b]) => api.footprint(market, a, b)));
   const tick = answers.find((a) => a.tick > 0)?.tick ?? 1;
   return foldMinutes(answers.flatMap((a) => a.bars), tick, barMs, settings, by);
+}
+
+/**
+ * An open chart's hours, from `from` until now, asked for again and again: after the first answer
+ * only the bars that can have moved are sent, for as long as the server finds every one before them
+ * as it sent it (footprint_history.rs, `History`). Each answer given is the whole.
+ */
+export function followHistory(market: string, barMs: number, from: number, settings: Settings, ask = api.footprintHistory): (to: number) => Promise<Footprint> {
+  let held: Awaited<ReturnType<typeof ask>> | null = null;
+  return async (to) => {
+    const was = held;
+    const fp = await ask(market, from, to, barMs, settings.unit, settings.ticks, was?.mark);
+    const after = fp.after;
+    if (after !== undefined && was) fp.bars = [...was.bars.filter((b) => b.time <= after), ...fp.bars];
+    return (held = fp);
+  };
 }
 
 /** The folding worker, started with the first chart of minutes; null where it cannot run. */
@@ -95,7 +137,7 @@ export function foldRecorded(minutes: Float64Array<ArrayBuffer>, tick: number, b
   return foldAway({ minutes, tick, by }, barMs, settings, [minutes.buffer]) as Promise<Footprint & { by: number }> | null;
 }
 
-function foldAway(what: { paths: string[]; headers?: never; by?: number } | { minutes: Float64Array; tick: number; by?: number }, barMs: number, settings: Settings, transfer: Transferable[] = []): Promise<Footprint> | null {
+function foldAway(what: { paths: string[]; plain: string[]; from: number; to: number; headers?: never; by?: number } | { minutes: Float64Array; tick: number; by?: number }, barMs: number, settings: Settings, transfer: Transferable[] = []): Promise<Footprint> | null {
   if (folder === undefined) {
     try {
       folder = new Worker(new URL('./fp-fold-worker.ts', import.meta.url), { type: 'module', name: 'tradoor-footprint' });

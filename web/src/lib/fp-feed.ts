@@ -208,11 +208,16 @@ export function feedFootprint(k: typeof Kit, c: FeedChart): string {
   const sentAt = [0];
   // The rows' grouping the last whole load fitted: a refresh folds its few bars onto the same grid.
   let by = 0;
+  /** When the server's last answer was asked for: it has everything until then, but the minutes not written yet. */
+  let heard = Date.now();
+  const history = hours ? k.followHistory(market_, barMs, from, settings) : null;
   const load = (span: number, asked = Date.now()) =>
-    k.fetchFootprint(market_, barMs, span === days ? from : asked - span * 86_400_000, asked, settings, span).then(
+    // Part of what is held goes onto its rows; the whole is fitted afresh.
+    (history?.(asked) ?? k.fetchFootprint(market_, barMs, span === days ? from : asked - span * 86_400_000, asked, settings, span, span === days ? undefined : by || undefined)).then(
       (fp) => {
         if (dropped) return;
         if ('by' in fp && typeof fp.by === 'number') by = fp.by;
+        if (flow && fp.grid !== grid) held = new Map();
         seen.answered(fp.bars, asked);
         let bars = fp.bars;
         if (flow) {
@@ -229,23 +234,26 @@ export function feedFootprint(k: typeof Kit, c: FeedChart): string {
         grid = fp.grid;
         fitted = fp.fitted;
         landed = true;
+        heard = asked;
         draw();
         c.setLoading(false);
       },
       () => c.setLoading(false),
     );
-  // A chart of minutes is brought up to date by its last two bars alone: the
-  // days of minutes refetched and refolded every twenty seconds held the page
-  // up for a quarter to three quarters of a second each time. The whole is
-  // read again now and then, which also fits its grid afresh.
+  // A chart of minutes is brought up to date by its last bars alone: from the one
+  // before that under way when the server last answered, asleep since or not. The days of minutes
+  // refetched and refolded every twenty seconds held the page up for a quarter
+  // to three quarters of a second each time. The whole is read again now and
+  // then, which also fits its grid afresh.
   let refreshes = 0;
-  const recent = async (asked = Date.now(), since = Math.floor(asked / barMs) * barMs - barMs) => {
-    const answer = await api.footprint(market_, since, asked).catch(() => null);
+  const recent = async (asked = Date.now()) => {
+    const answer = await api.footprint(market_, Math.floor(heard / barMs) * barMs - barMs, asked).catch(() => null);
     if (!answer || dropped || by === 0) return;
     const fresh = k.foldMinutes(answer.bars.map((b) => ({ at: b.at, levels: b.levels })), answer.tick > 0 ? answer.tick : grid / by, barMs, settings, by).bars;
     const kept = new Map(shown.map((b) => [b.time, b] as const));
     for (const bar of fresh) kept.set(bar.time, bar);
     shown = [...kept.values()].sort((a, b) => a.time - b.time);
+    heard = asked;
     seen.answered(fresh, asked);
     draw();
   };
@@ -270,7 +278,8 @@ export function feedFootprint(k: typeof Kit, c: FeedChart): string {
     c.setLoading(false);
     if (flow) void load(1);
     else {
-      void recent(Date.now(), last.time);
+      heard = last.time;
+      void recent();
       check = setTimeout(() => void load(days), STITCH_CHECK_MS);
     }
   } else void load(days);
@@ -305,8 +314,10 @@ export function feedFootprint(k: typeof Kit, c: FeedChart): string {
   });
   const timer = setInterval(() => {
     refreshes += 1;
-    if (!flow && !hours && by > 0 && refreshes % 30 !== 0) void recent();
-    else void load(flow && !hours ? 1 : days);
+    // Asleep for close to a day, more was missed than its last day, or than one request may carry: the whole again.
+    const whole = !landed || Date.now() - heard > 20 * 3_600_000;
+    if (!flow && !hours && by > 0 && !whole && refreshes % 30 !== 0) void recent();
+    else void load(flow && !hours && !whole ? 1 : days);
   }, flow || hours ? 60_000 : 20_000);
   let offPrints = () => {};
   let tailTimer: ReturnType<typeof setInterval> | undefined;
