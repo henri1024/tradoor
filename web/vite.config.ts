@@ -43,7 +43,7 @@ export default defineConfig({
     modulePreload: { polyfill: false },
     assetsInlineLimit: 0,
     // The app, the Community's showcase (a page of its own that draws scripts with the same engine),
-    // and the learn pages: plain HTML for search engines, no script.
-    rolldownOptions: { input: { index: 'index.html', community: 'community.html', ...Object.fromEntries(LEARN.map((page) => [`learn-${page}`, `learn/${page}/index.html`])) } },
+    // the docs, and the learn pages: plain HTML for search engines.
+    rolldownOptions: { input: { index: 'index.html', community: 'community.html', doc: 'doc.html', ...Object.fromEntries(LEARN.map((page) => [`learn-${page}`, `learn/${page}/index.html`])) } },
   },
 });

@@ -38,6 +38,8 @@ export function preload(): Plugin {
     transformIndexHtml: {
       order: 'post',
       handler(_html, ctx): HtmlTagDescriptor[] {
+        // The docs are read, not drawn: no engine.
+        if (ctx.path === '/doc.html') return [];
         const files = Object.keys(ctx.bundle ?? {});
         // The app's panels are the app's: the showcase loads only the engine.
         const app = ctx.path === '/index.html';
