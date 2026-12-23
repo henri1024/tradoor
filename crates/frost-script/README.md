@@ -11,7 +11,7 @@ mark(crossover(close, average), "Up", below, green)
 
 - **Reference:** https://tradoorterminal.com/doc.html
 - **AI instructions** for turning a Pine Script v6 indicator into Frost Script: [`web/public/frost-script-ai.txt`](../../web/public/frost-script-ai.txt) (the editor copies them)
-- **Community scripts, drawn live:** https://tradoorterminal.com/community.html
+- **Community scripts, each with its chart:** https://tradoorterminal.com/community.html
 
 ## What it does
 

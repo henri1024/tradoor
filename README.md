@@ -335,7 +335,7 @@ tradoor's own language for indicators.
 - **Built-ins as source:** most built-ins are written in Frost Script, EMA Cross and SMA Cross with their alerts among them. Open one's settings and the Source tab shows it, giving the same numbers. The five that need more than candles and their buyers say why.
 - **Strategies:** `long`, `short`, `exit`, `stop` and `target` make a script a strategy for the strategy tester.
 - **From Pine Script v6:** the editor copies instructions for an AI chat (Claude, ChatGPT, Gemini…) that converts a Pine v6 indicator or strategy. A conversion pasted with its line breaks lost, or with Pine left in it, is mended on the spot.
-- **Community:** share a script under a username chosen once, with a description. Every public one has its chart on the [showcase](https://tradoorterminal.com/community.html).
+- **Community:** share a script under your username, with a description. Every public one has its chart on the [showcase](https://tradoorterminal.com/community.html).
 - **Docs:** the [reference](https://tradoorterminal.com/doc.html) has the whole language.
 
 A script can only draw on its chart. It runs in a WebAssembly module that imports nothing, has no way to reach the network, the page or an account, and is held to limits on depth, memory and work. The worst a script can do is draw a wrong line. How it is built: [crates/frost-script](crates/frost-script/README.md).
