@@ -1,9 +1,9 @@
 /**
  * A chart picture's title, one line over the chart rather than on it: the
- * market, its timeframe and exchange, the bar's prices, when the picture was
- * taken and, when asked, whose it is — a picture passed on says what it is of. Drawn on
- * the page, in its own font and colours, and only then made a PNG. Loaded
- * with the first picture.
+ * market, its timeframe and exchange, the bar's prices, who made the picture
+ * and when — a picture passed on says what it is of. Small beside the chart's
+ * own figures, which are what a picture is for. Drawn on the page, in its own
+ * font and colours, and only then made a PNG. Loaded with the first picture.
  */
 import type { CaptureTitle } from './capture';
 
@@ -24,29 +24,35 @@ async function owl(): Promise<HTMLImageElement | null> {
   return img.decode().then(() => img, () => null);
 }
 
-/** The strip's height over the chart, in CSS pixels. */
-const STRIP = 26;
+/** The strip's height over the chart and its letters' size, in CSS pixels, on a chart `USUAL` wide or wider. */
+const [STRIP, SIZE, USUAL] = [16, 8, 1040];
+/** A narrower chart's are smaller with it, as its picture is drawn larger; never under this, for a phone's. */
+const LEAST = 0.72;
 
 /** Titled, as a PNG; past `most` bytes, where a limit is given, as the best JPEG that fits it. */
 export async function titled({ picture, px }: { picture: ImageBitmap; px: number }, title: CaptureTitle, most = Infinity): Promise<Blob> {
   const mark = title.mark ? await owl() : null;
   const canvas = document.createElement('canvas');
-  const strip = Math.round(STRIP * px);
+  const wide = picture.width / px;
+  const k = Math.min(1, Math.max(LEAST, wide / USUAL));
+  // Whole pixels of the picture, so the line under it is sharp.
+  const strip = Math.round(STRIP * k * px);
+  const high = strip / px;
   canvas.width = picture.width;
   canvas.height = picture.height + strip;
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('this browser will not draw the picture');
   ctx.drawImage(picture, 0, strip);
-  const wide = picture.width / px;
   picture.close();
   ctx.scale(px, px);
   const family = getComputedStyle(document.body).fontFamily || 'monospace';
   const text = themed('--text', '#dfe6e0');
   // One line over the chart, nothing on it: the market and the bar on the left, when (and by whom) on the right.
   ctx.fillStyle = themed('--surface', '#0d100e');
-  ctx.fillRect(0, 0, wide, STRIP);
+  ctx.fillRect(0, 0, wide, high);
   ctx.fillStyle = themed('--border', '#232823');
-  ctx.fillRect(0, STRIP - 1, wide, 1);
+  const line = Math.max(1, Math.round(px / 2)) / px;
+  ctx.fillRect(0, high - line, wide, line);
   type Run = { text: string; size: number; bold?: boolean; color: string; alpha?: number };
   const font = (run: Run) => `${run.bold ? 700 : 400} ${run.size}px ${family}`;
   const measure = (runs: Run[]) =>
@@ -54,25 +60,28 @@ export async function titled({ picture, px }: { picture: ImageBitmap; px: number
       ctx.font = font(run);
       return sum + ctx.measureText(run.text).width;
     }, 0);
-  const symbol: Run = { text: title.symbol, size: 12.5, bold: true, color: text };
-  const detail: Run = { text: `  ${title.detail}`, size: 11, color: text, alpha: 0.6 };
-  const ohlc: Run = { text: `   ${title.ohlc}`, size: 11, color: text, alpha: 0.6 };
-  const change: Run = { text: ` ${title.change}`, size: 11, color: themed(title.up ? '--bull' : '--bear', title.up ? '#aafd35' : '#ff4d5f') };
-  const name: Run[] = title.by ? [{ text: `@${title.by}`, size: 11, bold: true, color: text, alpha: 0.85 }] : [];
-  const time: Run = { text: title.time, size: 11, color: text, alpha: 0.5 };
-  const dot: Run = { text: '  ·  ', size: 11, color: text, alpha: 0.42 };
+  const size = SIZE * k;
+  const symbol: Run = { text: title.symbol, size, bold: true, color: text };
+  const detail: Run = { text: `  ${title.detail}`, size, color: text, alpha: 0.6 };
+  const ohlc: Run = { text: `   ${title.ohlc}`, size, color: text, alpha: 0.6 };
+  const change: Run = { text: ` ${title.change}`, size, color: themed(title.up ? '--bull' : '--bear', title.up ? '#aafd35' : '#ff4d5f') };
+  const name: Run[] = title.by ? [{ text: 'created by ', size, color: text, alpha: 0.6 }, { text: title.by, size, bold: true, color: text, alpha: 0.85 }] : [];
+  const time: Run = { text: title.time, size, color: text, alpha: 0.6 };
+  const dot: Run = { text: '  ·  ', size, color: text, alpha: 0.42 };
   const bar = title.ohlc ? [ohlc, change] : [];
   const percent = /\(([^)]+)\)/.exec(title.change)?.[1] ?? '';
   const moved = title.ohlc ? [{ ...change, text: `  ${title.change.trim()}` }] : [];
   const tf: Run = { ...detail, text: `  ${title.detail.split(' · ')[0]}` };
   const pct: Run[] = percent ? [{ ...change, text: `  ${percent}` }] : [];
-  const [pad, gap] = [10, 16];
-  // A narrow chart (a phone's) gives up the bar's prices first, then the time, the exchange, the move in price for its percent; the market and the name stay.
+  const [pad, gap] = [8 * k, 14 * k];
+  // A narrow chart (a phone's) gives up the bar's prices first, then the move in price for its percent, the exchange, the move, the time; the market and the name stay.
+  const signed: Run[] = [...name, ...(name.length ? [dot] : []), time];
   const choices: [Run[], Run[]][] = [
-    [[symbol, detail, ...bar], [...name, ...(name.length ? [dot] : []), time]],
-    [[symbol, detail, ...moved], [...name, ...(name.length ? [dot] : []), time]],
-    [[symbol, detail, ...moved], name],
-    [[symbol, tf, ...moved], name],
+    [[symbol, detail, ...bar], signed],
+    [[symbol, detail, ...moved], signed],
+    [[symbol, detail, ...pct], signed],
+    [[symbol, tf, ...pct], signed],
+    [[symbol, tf], signed],
     [[symbol, tf, ...pct], name],
     [[symbol, ...pct], name],
   ];
@@ -80,24 +89,27 @@ export async function titled({ picture, px }: { picture: ImageBitmap; px: number
   const found = choices.find((c) => needs(c) <= wide);
   // Narrower still, the last of them made smaller until it fits, never under two thirds.
   const last = choices[choices.length - 1]!;
-  const k = found ? 1 : Math.max(2 / 3, (wide - pad * 2 - gap) / (needs(last) - pad * 2 - gap));
-  const small = (runs: Run[]) => runs.map((r) => ({ ...r, size: r.size * k }));
+  const less = found ? 1 : Math.max(2 / 3, (wide - pad * 2 - gap) / (needs(last) - pad * 2 - gap));
+  const small = (runs: Run[]) => runs.map((r) => ({ ...r, size: r.size * less }));
   const [left, tail] = found ?? [small(last[0]), small(last[1])];
+  // Its capitals as far from the strip's top as from the line under it. Measured large: a browser rounds a small letter's height.
+  ctx.font = font({ ...left[0]!, size: left[0]!.size * 40 });
+  const base = (high - line + ctx.measureText('H').actualBoundingBoxAscent / 40) / 2;
   const draw = (runs: Run[], x: number) => {
     for (const run of runs) {
       ctx.font = font(run);
       ctx.fillStyle = run.color;
       ctx.globalAlpha = run.alpha ?? 1;
-      ctx.fillText(run.text, x, STRIP / 2);
+      ctx.fillText(run.text, x, base);
       x += ctx.measureText(run.text).width;
     }
   };
-  ctx.textBaseline = 'middle';
+  ctx.textBaseline = 'alphabetic';
   draw(left, pad);
   draw(tail, wide - pad - measure(tail));
   // The owl, where the live chart has it (the engine leaves it out of the picture), and the name beside it.
   ctx.globalAlpha = 1;
-  if (mark && title.mark) signed(ctx, mark, title.mark.x, title.mark.y + STRIP, family, text);
+  if (mark && title.mark) brand(ctx, mark, title.mark.x, title.mark.y + high, family, text);
   let blob = await encoded(canvas, 'image/png');
   for (const quality of [0.92, 0.8, 0.6]) if (blob.size > most) blob = await encoded(canvas, 'image/jpeg', quality);
   return blob;
@@ -114,7 +126,7 @@ const [BIG, SMALL] = [11.5, 7.5];
  * right as the top bar writes it: the name bold, TERMINAL spread under it to
  * the same width, the two centred on the owl.
  */
-function signed(ctx: CanvasRenderingContext2D, owl: HTMLImageElement, x: number, y: number, family: string, color: string): void {
+function brand(ctx: CanvasRenderingContext2D, owl: HTMLImageElement, x: number, y: number, family: string, color: string): void {
   const [w, h] = [34, 34 * (1820 / 2320)];
   const middle = y + 17;
   ctx.drawImage(owl, x, middle - h / 2, w, h);

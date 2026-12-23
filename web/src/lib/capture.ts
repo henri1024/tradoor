@@ -15,8 +15,7 @@ import { errorText, isSignedOut } from './api';
 import { tl } from './i18n';
 import { authHeaders, session, SIGNED_OUT, startOver } from './owner';
 import { toast } from './toasts';
-import { readPref } from './prefs';
-import { CAPTURE_NAME, username } from './username';
+import { signsPictures, username } from './username';
 
 /** Across, in pixels: 4K, the width of a screenshot worth keeping. */
 export const CAPTURE_WIDE = 3840;
@@ -89,7 +88,7 @@ export const chartShot = (slot: string) => (wide: number): Promise<Shot> => call
 
 /** Taken, titled and signed, as a file: a PNG, or past `most` bytes a JPEG that fits. */
 function picture(snap: Snap, wide = CAPTURE_WIDE, most?: number): Promise<Blob> {
-  const title = { ...snap.title, by: snap.title.by ?? (readPref(CAPTURE_NAME) === '1' ? username() : null) };
+  const title = { ...snap.title, by: snap.title.by ?? (signsPictures() ? username() : null) };
   return Promise.all([snap.take(wide), import('./capture-title')]).then(([shot, { titled }]) => titled(shot, title, most));
 }
 

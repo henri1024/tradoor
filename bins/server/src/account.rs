@@ -389,7 +389,8 @@ pub async fn merge_offer(State(state): State<AppState>, headers: HeaderMap, Path
 
 /// `POST /api/account/merge/{offer}`: `{keep: "this" | "other"}`. Every key of
 /// the other account moves to the kept one, with its Telegram chats, Discord
-/// messages and push devices; the things of the one not kept stay under its
+/// messages, push devices and pictures shared by link, which anyone may be
+/// looking at; the other things of the one not kept stay under its
 /// id, untouched and unreadable (`account_merged`). Every browser signed in to
 /// it is signed out. Keeping the other one signs this browser in to it.
 pub async fn merge(State(state): State<AppState>, headers: HeaderMap, Path(token): Path<String>, Json(body): Json<Value>) -> ApiResult<Response> {
@@ -411,6 +412,8 @@ pub async fn merge(State(state): State<AppState>, headers: HeaderMap, Path(token
     tx.execute("UPDATE discord_user d SET owner = $1 WHERE owner = $2 AND NOT EXISTS (SELECT 1 FROM discord_user k WHERE k.owner = $1 AND k.user_id = d.user_id)", &[&keep, &drop]).await?;
     tx.execute("DELETE FROM discord_user WHERE owner = $1", &[&drop]).await?;
     tx.execute("UPDATE push_device SET owner = $1 WHERE owner = $2", &[&keep, &drop]).await?;
+    // Still seen by whoever has the link: somebody has to be able to take them down.
+    tx.execute("UPDATE snapshot SET owner = $1 WHERE owner = $2", &[&keep, &drop]).await?;
     tx.execute("UPDATE account_username SET owner = $1 WHERE owner = $2 AND NOT EXISTS (SELECT 1 FROM account_username WHERE owner = $1)", &[&keep, &drop]).await?;
     // The joined account's names, past and the one it went by, stay the kept account's.
     tx.execute("UPDATE account_username_past SET owner = $1 WHERE owner = $2", &[&keep, &drop]).await?;

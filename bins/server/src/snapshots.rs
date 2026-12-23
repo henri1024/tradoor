@@ -1,6 +1,7 @@
 //! Pictures of a chart shared by link: the page sends one it drew, and
-//! `/api/s/{id}` is a small page of it, with the tags X, Telegram and Discord
-//! make a preview from; `/api/s/{id}.png` is the picture alone.
+//! `/share/{id}` is a small page of it, with the tags X, Telegram and Discord
+//! make a preview from; `/share/{id}.png` is the picture alone.
+//! Not under `/api/`, which robots.txt keeps from the preview makers.
 //!
 //! Anyone with a link sees its picture, so only an account may make one: a
 //! picture is always somebody's, who can take it down (Settings, Account), as
@@ -148,12 +149,12 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Query(q):
             return Err(e);
         }
     }
-    Ok(Json(json!({ "id": id, "path": format!("/api/s/{id}") })).into_response())
+    Ok(Json(json!({ "id": id, "path": format!("/share/{id}") })).into_response())
 }
 
 fn listed(r: &tokio_postgres::Row) -> Value {
     let (id, mime): (String, String) = (r.get(0), r.get(2));
-    json!({ "id": id, "name": r.get::<_, String>(1), "path": format!("/api/s/{id}"), "image": format!("/api/s/{id}.{}", ending(&mime)), "at": r.get::<_, i64>(3) })
+    json!({ "id": id, "name": r.get::<_, String>(1), "path": format!("/share/{id}"), "image": format!("/share/{id}.{}", ending(&mime)), "at": r.get::<_, i64>(3) })
 }
 
 /// `GET /api/snapshots`: this account's, the newest first.
@@ -228,16 +229,27 @@ fn site(headers: &HeaderMap) -> Option<String> {
     (plain && !host.is_empty()).then(|| format!("{}://{host}", if here { "http" } else { "https" }))
 }
 
-/// `GET /api/s/{id}`: the picture on a page of its own; with `.png` or `.jpg`, the picture.
-pub async fn show(State(state): State<AppState>, headers: HeaderMap, Path(file): Path<String>) -> Response {
+/// What a link asks for: a picture's id, and whether the picture alone.
+fn asked(file: &str) -> Option<(&str, bool)> {
     let (id, alone) = match file.split_once('.') {
         Some((id, "png" | "jpg")) => (id, true),
-        Some(_) => return missing(),
-        None => (file.as_str(), false),
+        Some(_) => return None,
+        None => (file, false),
     };
-    if !valid_id(id) {
-        return missing();
+    valid_id(id).then_some((id, alone))
+}
+
+/// `GET /api/s/{id}`: where a link led on its first day, sent on.
+pub async fn moved(Path(file): Path<String>) -> Response {
+    match asked(&file) {
+        Some(_) => (StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, format!("/share/{file}"))]).into_response(),
+        None => missing(),
     }
+}
+
+/// `GET /share/{id}`: the picture on a page of its own; with `.png` or `.jpg`, the picture.
+pub async fn show(State(state): State<AppState>, headers: HeaderMap, Path(file): Path<String>) -> Response {
+    let Some((id, alone)) = asked(&file) else { return missing() };
     let found = async { Ok::<_, ApiError>(state.pool.get().await?.query_opt("SELECT name, mime, market, timeframe FROM snapshot WHERE id = $1", &[&id]).await?) };
     let row = match found.await {
         Ok(Some(row)) => row,
@@ -257,10 +269,16 @@ pub async fn show(State(state): State<AppState>, headers: HeaderMap, Path(file):
     ([(header::CACHE_CONTROL, "no-cache")], Html(page(&site, id, &name, ending(&mime), chart.as_ref().map(|(m, t)| (m.as_str(), t.as_str()))))).into_response()
 }
 
-const STYLE: &str = "*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;flex-direction:column;background:#0d100e;color:#dfe6e0;font:14px/1.4 system-ui,sans-serif}\
-header{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:10px 16px;border-bottom:1px solid #232823}h1{flex:1;min-width:0;margin:0;font-size:14px;font-weight:600;overflow-wrap:anywhere}\
-a{color:inherit;text-decoration:none}.home{display:flex}.home img{height:26px;display:block}.open{display:inline-flex;align-items:center;height:32px;padding:0 14px;background:#aafd35;color:#0d100e;font-weight:600}.open span,h1{text-box:trim-both cap alphabetic}\
-main{flex:1;display:grid;place-items:center;padding:16px}main img{display:block;max-width:100%;max-height:calc(100vh - 86px);border:1px solid #232823}";
+const STYLE: &str = "*{box-sizing:border-box}body{margin:0;height:100vh;height:100dvh;display:flex;flex-direction:column;background:#050605;color:#dfe6e0;font:13px/1.4 ui-monospace,'Cascadia Mono',Menlo,Consolas,monospace}\
+header{flex:none;display:flex;align-items:center;gap:8px;padding:8px 16px;background:#0d100e;border-bottom:1px solid #232823}a{color:inherit;text-decoration:none}\
+.home{display:flex;align-items:center;gap:8px;margin-right:auto}.home img{display:block;height:26px}.home span{display:grid;gap:4px}.home b,.home i{display:block;text-box:trim-both cap alphabetic;line-height:1}.home b{font-size:13px;letter-spacing:.12em}.home i{font-style:normal;font-size:8px;letter-spacing:.33em;opacity:.75}\
+.copy,.open{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:34px;padding:0 14px;border:0;font:inherit;font-weight:600;white-space:nowrap;cursor:pointer}.copy span,.open span,h1{text-box:trim-both cap alphabetic;line-height:1}.copy svg,.open svg{flex:none;width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}\
+.copy{min-width:122px;background:none;color:#dfe6e0}.copy:hover{background:#1a1f1b}.copy.done{color:#aafd35}.open{background:#aafd35;color:#0d100e}.open:hover{background:#bfff63}:focus-visible{outline:2px solid #aafd35;outline-offset:2px}\
+main{flex:1;min-height:0;display:flex;overflow:auto}.pic{display:block;margin:auto;padding:0;border:0;background:none;cursor:zoom-in}.pic img{display:block;max-width:100vw;max-height:calc(100vh - 87px);max-height:calc(100dvh - 87px)}.full .pic{cursor:zoom-out}.full .pic img{max-width:none;max-height:none}\
+footer{flex:none;display:flex;align-items:center;justify-content:center;height:36px;padding:0 16px;border-top:1px solid #232823}h1{margin:0;font-size:12px;font-weight:400;color:#9aa39c;overflow:hidden;overflow-clip-margin:4px;overflow:clip;text-overflow:ellipsis;white-space:nowrap}.gone{margin:auto}\
+@media(max-width:480px){header{padding:8px 10px;gap:4px}.copy{min-width:40px;padding:0 10px}.copy span{display:none}.open{padding:0 12px}}";
+
+const HOME: &str = r#"<a class="home" href="/" aria-label="Tradoor Terminal"><img src="/mark.svg" alt=""><span><b>TRADOOR</b><i>TERMINAL</i></span></a>"#;
 
 fn head(title: &str, tags: &str) -> String {
     format!(r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>{title}</title>{tags}<link rel="icon" href="/favicon.svg"><style>{STYLE}</style>"#)
@@ -268,22 +286,21 @@ fn head(title: &str, tags: &str) -> String {
 
 fn page(site: &str, id: &str, name: &str, ending: &str, chart: Option<(&str, &str)>) -> String {
     let name = escape(name);
-    let image = format!("/api/s/{id}.{ending}");
+    let image = format!("/share/{id}.{ending}");
     let tags = format!(
-        r#"<meta property="og:type" content="article"><meta property="og:site_name" content="Tradoor Terminal"><meta property="og:title" content="{name}"><meta property="og:description" content="A chart from Tradoor Terminal"><meta property="og:url" content="{site}/api/s/{id}"><meta property="og:image" content="{site}{image}"><meta property="og:image:alt" content="{name}"><meta name="twitter:card" content="summary_large_image">"#,
+        r#"<meta property="og:type" content="article"><meta property="og:site_name" content="Tradoor Terminal"><meta property="og:title" content="{name}"><meta property="og:description" content="A chart from Tradoor Terminal"><meta property="og:url" content="{site}/share/{id}"><meta property="og:image" content="{site}{image}"><meta property="og:image:alt" content="{name}"><meta name="twitter:card" content="summary_large_image">"#,
         site = escape(site)
     );
     // The market as a link carries it: its only sign outside a query's own is the colon, which may stand there.
     let to = chart.map_or("/".into(), |(market, tf)| format!("/?market={}&amp;tf={tf}", escape(market)));
-    let open = if chart.is_some() { "Open this chart" } else { "Open the terminal" };
     format!(
-        r#"{head}<header><a class="home" href="/" aria-label="Tradoor Terminal"><img src="/mark.svg" alt=""></a><h1>{name}</h1><a class="open" href="{to}"><span>{open}</span></a></header><main><a href="{image}"><img src="{image}" alt="{name}"></a></main></html>"#,
+        r#"{head}<header>{HOME}<button class="copy" type="button" aria-label="Copy link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4.5 4.5 0 0 0 6.4 0l3.2-3.2a4.5 4.5 0 0 0-6.4-6.4l-1.1 1.1M14 10a4.5 4.5 0 0 0-6.4 0l-3.2 3.2a4.5 4.5 0 0 0 6.4 6.4l1.1-1.1"/></svg><span>Copy link</span></button><a class="open" href="{to}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v3m0 8v5M17 4v5m0 7v4M4.5 7h5v8h-5zM14.5 9h5v7h-5z"/></svg><span>Launch terminal</span></a></header><main><button class="pic" type="button" aria-label="Show the picture full size"><img src="{image}" alt="{name}"></button></main><footer><h1>{name}</h1></footer><script src="/shared.js" defer></script></html>"#,
         head = head(&format!("{name} · Tradoor Terminal"), &tags)
     )
 }
 
 fn missing() -> Response {
-    let body = format!(r#"{}<header><a class="home" href="/" aria-label="Tradoor Terminal"><img src="/mark.svg" alt=""></a><h1>This picture is no longer here</h1><a class="open" href="/"><span>Open the terminal</span></a></header></html>"#, head("No such picture · Tradoor Terminal", ""));
+    let body = format!(r#"{}<header>{HOME}<a class="open" href="/"><span>Launch terminal</span></a></header><main><h1 class="gone">This picture is no longer here</h1></main></html>"#, head("No such picture · Tradoor Terminal", ""));
     (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")], Html(body)).into_response()
 }
 
@@ -309,6 +326,9 @@ mod tests {
         for no in ["", "abc", "../../etc12", "ABCDEFGHJK", "abcdefghi/", "abcdefghijk"] {
             assert!(!valid_id(no), "{no}");
         }
+        assert_eq!(asked("abcdefghij"), Some(("abcdefghij", false)));
+        assert_eq!(asked("abcdefghij.jpg"), Some(("abcdefghij", true)));
+        assert!(asked("abcdefghij.svg").is_none() && asked("abcdefghij.jpg.jpg").is_none());
     }
 
     #[test]
@@ -316,16 +336,18 @@ mod tests {
         assert_eq!(checked("  BTCUSDT 15m\n · Binance  Perp ").unwrap(), "BTCUSDT 15m · Binance Perp");
         assert!(checked(" \n ").is_err() && checked(&"x".repeat(81)).is_err());
         let html = page("https://x.example", "abcdefghij", "\"><script>alert(1)</script>", "png", None);
-        assert!(!html.contains("<script"), "{html}");
+        assert!(!html.contains("<script>") && html.matches("<script").count() == 1, "{html}");
         assert!(html.contains("&quot;&gt;&lt;script&gt;"));
     }
 
     #[test]
     fn a_page_carries_what_a_preview_reads_and_the_chart_it_is_of() {
         let html = page("https://x.example", "abcdefghij", "BTCUSDT 15m", "jpg", Some(("binance-perp:BTCUSDT", "15m")));
-        assert!(html.contains(r#"<meta property="og:image" content="https://x.example/api/s/abcdefghij.jpg">"#));
+        assert!(html.contains(r#"<meta property="og:image" content="https://x.example/share/abcdefghij.jpg">"#));
         assert!(html.contains(r#"<meta name="twitter:card" content="summary_large_image">"#));
         assert!(html.contains(r#"href="/?market=binance-perp:BTCUSDT&amp;tf=15m""#));
+        // Nothing on the page leads to the bare picture, which has no way on to the terminal.
+        assert!(!html.contains(r#"href="/share/"#), "{html}");
     }
 
     #[test]

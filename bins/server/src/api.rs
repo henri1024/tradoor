@@ -177,7 +177,7 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/admin/promos/{id}/image", axum::routing::put(crate::promos::upload).layer(axum::extract::DefaultBodyLimit::max(crate::promos::MAX_IMAGE + 1024)))
         .route("/snapshots", get(crate::snapshots::list).post(crate::snapshots::create).layer(axum::extract::DefaultBodyLimit::max(crate::snapshots::MAX_IMAGE + 1024)))
         .route("/snapshots/{id}", delete(crate::snapshots::delete))
-        .route("/s/{file}", get(crate::snapshots::show))
+        .route("/s/{file}", get(crate::snapshots::moved))
         .route("/admin/snapshots", get(crate::snapshots::admin_list))
         .route("/admin/snapshots/{id}", delete(crate::snapshots::admin_delete))
         .route("/admin/scripts", get(crate::scripts::moderate_list))
@@ -294,11 +294,18 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/{venue}/{symbol}/{bar}/{file}", get(footprint::day_file))
         .layer(middleware::from_fn_with_state(state.clone(), limits::middleware))
         .layer(middleware::from_fn(server_timing))
+        .with_state(state.clone());
+
+    // Pictures shared by link: outside /api, for a tidy address and for robots.txt.
+    let share = Router::new()
+        .route("/{file}", get(crate::snapshots::show))
+        .layer(middleware::from_fn_with_state(state.clone(), limits::middleware))
+        .layer(middleware::from_fn(server_timing))
         .with_state(state);
 
     let data = Router::new().fallback_service(ServeDir::new(data_dir)).layer(middleware::from_fn(cache_partitions));
 
-    let mut app = Router::new().nest("/api", api).nest("/data/footprint-bars", bars).nest("/data", data);
+    let mut app = Router::new().nest("/api", api).nest("/data/footprint-bars", bars).nest("/data", data).nest("/share", share);
     if let Some(web) = web_dir {
         // The build's own `.br` and `.gz` beside each file, sent as they are.
         let index = ServeFile::new(web.join("index.html")).precompressed_br().precompressed_gzip();

@@ -25,7 +25,7 @@ export default defineConfig({
   server: {
     port: 5173,
     // ws: the exchange stream relay for networks that block the exchanges.
-    proxy: { '/api': { target: server, ws: true }, '/data': server },
+    proxy: { '/api': { target: server, ws: true }, '/data': server, '/share/': server },
     // The built-in indicators' formulas live with the formula crate, and its tests read them too.
     fs: { allow: ['.', '../crates/frost-script/sources'] },
   },
