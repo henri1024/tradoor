@@ -30,6 +30,8 @@ pub struct AppState {
     pub messenger: Arc<crate::messenger::Messenger>,
     pub data: DataDir,
     pub catalog: Arc<Catalog>,
+    /// The Community's scripts, drawn.
+    pub showcase: Arc<crate::showcase::Showcase>,
     /// Absent when no ticker's liquidations are being kept.
     pub liquidations: Option<Arc<liquidations::Collector>>,
     /// Absent when no coin's open interest is being recorded.
@@ -181,6 +183,7 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/scripts/{id}", axum::routing::put(crate::scripts::update).delete(crate::scripts::delete))
         .route("/community", get(crate::scripts::community))
         .route("/community/{id}", get(crate::scripts::community_script))
+        .route("/community/{id}/drawing", get(crate::showcase::drawing))
         .route("/markets", get(markets))
         .route("/catalog", get(catalog_wire))
         .route("/history", get(history))

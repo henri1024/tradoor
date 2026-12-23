@@ -4,7 +4,9 @@
 //!
 //! A script is kept as its text and checked here by the formula crate itself
 //! (crates/frost-script), the one the browser runs it with: whether it checks is kept
-//! beside it. Nothing of it runs on the server. The moderator, holding the admin
+//! beside it. A public one is run here for its card in the Community's showcase
+//! (`showcase`), and one an alert asks for as its bars close (`rule_watch`), each
+//! within a bound of steps. The moderator, holding the admin
 //! key, lists every script and can remove one — kept, with why, but run for no
 //! one — restore it, or delete it.
 //!
@@ -33,7 +35,7 @@ const MAX_LISTED: i64 = 300;
 const MAX_FLAG_SCAN: i64 = 5000;
 const DAY_MS: i64 = 86_400_000;
 /// Public scripts the Community lists at once, the last changed first.
-const MAX_COMMUNITY: i64 = 500;
+pub const MAX_COMMUNITY: i64 = 500;
 /// A description, in characters: at most, and at least to share the script.
 const MAX_ABOUT: usize = 1000;
 const SHARED_ABOUT: usize = 30;
@@ -83,7 +85,7 @@ fn previewed(p: &Preview) -> Option<(String, String, String)> {
 }
 
 /// The preview of a row's three columns, as the browser reads it.
-fn preview_json(market: Option<String>, timeframe: Option<String>, inputs: Option<String>) -> Value {
+pub fn preview_json(market: Option<String>, timeframe: Option<String>, inputs: Option<String>) -> Value {
     match (market, timeframe) {
         (Some(market), Some(timeframe)) => {
             let inputs: Vec<f64> = inputs.unwrap_or_default().split(':').filter_map(|v| v.parse().ok()).collect();
@@ -277,6 +279,7 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Json(body
             &[&id, &owner, &name, &body.source, &checks, &now, &body.public.unwrap_or(false), &about, &pm, &pt, &pi],
         )
         .await?;
+    state.showcase.changed();
     Ok(Json(row(&r)))
 }
 
@@ -304,6 +307,7 @@ pub async fn update(State(state): State<AppState>, headers: HeaderMap, Path(id):
             &[&id, &owner, &name, &body.source, &checks, &now_ms(), &body.public, &about, &pm, &pt, &pi],
         )
         .await?;
+    state.showcase.changed();
     match r {
         Some(r) => Ok(Json(row(&r))),
         None => Err(ApiError::not_found("no such script of yours, or the moderator removed it")),
@@ -314,6 +318,7 @@ pub async fn update(State(state): State<AppState>, headers: HeaderMap, Path(id):
 pub async fn delete(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult<StatusCode> {
     let owner = account(&state, &headers)?;
     state.pool.get().await?.execute("DELETE FROM frost_script WHERE id = $1 AND owner = $2", &[&id, &owner]).await?;
+    state.showcase.changed();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -549,6 +554,7 @@ pub async fn moderate(State(state): State<AppState>, headers: HeaderMap, Path(id
         Ok(Some(0)) => ApiError::not_found("no such script").into_response(),
         Ok(Some(_)) => {
             tracing::info!(script = %id, action = %a.action, "moderated");
+            state.showcase.changed();
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(None) => ApiError::bad_request("remove, restore or delete").into_response(),

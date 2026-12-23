@@ -15,6 +15,7 @@ tradoor-venues = { path = "crates/venues" }
 tradoor-limits = { path = "crates/limits" }
 tradoor-render = { path = "crates/render" }
 tradoor-frost-script = { path = "crates/frost-script" }
+tradoor-frost-script-wasm = { path = "crates/frost-script-wasm" }
 
 [profile.release]
 lto = true

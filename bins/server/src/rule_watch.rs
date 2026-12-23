@@ -326,7 +326,7 @@ async fn read(pool: &deadpool_postgres::Pool) -> anyhow::Result<Vec<Watched>> {
 }
 
 /// A market's bars at `interval`, `limit` of them ending at `end` (or now), oldest first.
-async fn fetch(http: &reqwest::Client, market: &MarketRef, native: &str, interval: Interval, end: Option<i64>, limit: u32) -> anyhow::Result<Vec<Candle>> {
+async fn fetch(http: &reqwest::Client, market: &MarketRef, native: &str, interval: Interval, end: Option<i64>, limit: u32, patience: Duration) -> anyhow::Result<Vec<Candle>> {
     let (venue, exchange) = (market.venue, market.venue.exchange());
     let limit = limit.min(page_of(venue));
     let until = end.unwrap_or_else(now_ms);
@@ -343,8 +343,8 @@ async fn fetch(http: &reqwest::Client, market: &MarketRef, native: &str, interva
     // Within this server's share of the exchange; one that refused, or whose
     // room is spent, is not asked: the read waits for the next minute.
     let sent = match post {
-        Some(body) => http.post(&url).header("content-type", "application/json").body(body).send_limited_within(PATIENCE).await,
-        None => http.get(&url).send_limited_within(PATIENCE).await,
+        Some(body) => http.post(&url).header("content-type", "application/json").body(body).send_limited_within(patience).await,
+        None => http.get(&url).send_limited_within(patience).await,
     };
     let resp = match sent {
         Ok(resp) => resp,
@@ -380,20 +380,15 @@ async fn fetch(http: &reqwest::Client, market: &MarketRef, native: &str, interva
     Ok(candles)
 }
 
-/// The series read whole when it holds too few, else its last three bars.
-async fn top_up(http: &reqwest::Client, market: &str, native: &str, interval: Interval, series: &mut Series) -> anyhow::Result<()> {
-    let m = MarketRef::parse(market).ok_or_else(|| anyhow::anyhow!("{market} is not a market"))?;
-    if series.warmed >= series.need {
-        let fresh = fetch(http, &m, native, interval, None, 3).await?;
-        merge(&mut series.bars, fresh, series.need);
-        return Ok(());
-    }
+/// The market's newest `need` bars or so, a page at a time while the exchange has more: oldest first, the forming one
+/// last. Each page waits at most `patience` for room in this server's share of the exchange.
+pub async fn read_whole(http: &reqwest::Client, m: &MarketRef, native: &str, interval: Interval, need: usize, patience: Duration) -> anyhow::Result<Vec<Candle>> {
     let page = page_of(m.venue);
-    let mut bars = fetch(http, &m, native, interval, None, page).await?;
+    let mut bars = fetch(http, m, native, interval, None, page, patience).await?;
     // Back a page at a time, while the exchange has more.
-    while bars.len() < series.need {
+    while bars.len() < need {
         let Some(oldest) = bars.first().map(|c| c.open_time) else { break };
-        let older = fetch(http, &m, native, interval, Some(oldest - 1), page).await?;
+        let older = fetch(http, m, native, interval, Some(oldest - 1), page, patience).await?;
         if older.is_empty() {
             break;
         }
@@ -403,6 +398,18 @@ async fn top_up(http: &reqwest::Client, market: &str, native: &str, interval: In
             break;
         }
     }
+    Ok(bars)
+}
+
+/// The series read whole when it holds too few, else its last three bars.
+async fn top_up(http: &reqwest::Client, market: &str, native: &str, interval: Interval, series: &mut Series) -> anyhow::Result<()> {
+    let m = MarketRef::parse(market).ok_or_else(|| anyhow::anyhow!("{market} is not a market"))?;
+    if series.warmed >= series.need {
+        let fresh = fetch(http, &m, native, interval, None, 3, PATIENCE).await?;
+        merge(&mut series.bars, fresh, series.need);
+        return Ok(());
+    }
+    let bars = read_whole(http, &m, native, interval, series.need, PATIENCE).await?;
     let keep = series.need;
     series.bars.clear();
     merge(&mut series.bars, bars, keep);

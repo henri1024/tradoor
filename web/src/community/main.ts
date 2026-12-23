@@ -1,9 +1,11 @@
 /**
  * The Community's showcase: every public Frost Script with its description and
  * its author, each drawn on the chart it was shared from by tradoor's own
- * engine — the worker and WebAssembly the app runs, on live data — so nothing
- * of a script is kept but its text. A card's picture is made one chart at a
- * time, taken and let go; the script opened stays live, to move about in.
+ * engine. A card's chart is drawn by the server, once for everyone, and sent as
+ * its shapes and words (still.ts): the page fills them in and runs nothing. The
+ * script opened runs here, in the worker and WebAssembly the app runs, on live
+ * data, to move about in — and so does a card the server cannot draw, one chart
+ * at a time, taken and let go.
  * Everything a reader wrote is put on the page as text, never as markup.
  *
  * It shares nothing with the app's own code but the worker: its own few lines
@@ -12,8 +14,10 @@
  * on every visit.
  */
 import type { Calls, ChartStatus, FromWorker, StudyMeta, ToWorker } from '../engine/protocol';
+import shown from '../../../crates/frost-script/sources/showcase.json';
 import './community.css';
 import { errorText } from '../lib/error-text';
+import { paint, sizeOf, still } from './still';
 
 interface Preview {
   market: string;
@@ -45,9 +49,9 @@ interface Full extends Listed {
  */
 const OWN_SOURCES = import.meta.glob<string>('../../../crates/frost-script/sources/*.frost', { query: '?raw&showcase', import: 'default', eager: true });
 /** An example in the editor rather than one of the built-ins. */
-const NOT_BUILT_IN = new Set(['ema200']);
-/** The timeframe each is best seen on; the rest on the hour. */
-const OWN_TIMEFRAMES: Record<string, string> = { sessions: '15m', vwap: '15m', moon: '1d', ichimoku: '4h', swingmap: '4h', fvg: '4h' };
+const NOT_BUILT_IN = new Set(shown.skip);
+/** The timeframe each is best seen on; the rest on the hour. The server draws them from the same file. */
+const OWN_TIMEFRAMES: Record<string, string> = shown.timeframes;
 
 function ownScripts(): Full[] {
   return Object.entries(OWN_SOURCES)
@@ -133,14 +137,25 @@ interface HeldChart {
   readonly feed: HTMLCanvasElement;
 }
 
-const worker = new Worker(new URL('../engine/worker.ts', import.meta.url), { type: 'module', name: 'tradoor-engine' });
+/** Started by the first chart drawn here: the cards the server draws need none. */
+let worker: Worker | null = null;
 const slots = new Map<string, Slot>();
 const pending = new Map<number, { resolve(v: unknown): void; reject(e: Error): void }>();
 let nextRequest = 1;
 let broken: string | null = null;
 
-const send = (msg: ToWorker, transfer: Transferable[] = []): void => worker.postMessage(msg, transfer);
-worker.onmessage = (e: MessageEvent<FromWorker>) => {
+function startEngine(): Worker {
+  const w = new Worker(new URL('../engine/worker.ts', import.meta.url), { type: 'module', name: 'tradoor-engine' });
+  w.onmessage = heard;
+  w.onerror = (e) => {
+    broken = e.message || 'the chart engine stopped';
+    for (const s of slots.values()) s.status({ loading: false, error: broken } as ChartStatus);
+  };
+  w.postMessage({ t: 'timeZone', offsetMinutes: -new Date().getTimezoneOffset() } satisfies ToWorker);
+  return w;
+}
+const send = (msg: ToWorker, transfer: Transferable[] = []): void => (worker ??= startEngine()).postMessage(msg, transfer);
+function heard(e: MessageEvent<FromWorker>): void {
   const m = e.data;
   if (m.t === 'reply') {
     const p = pending.get(m.req);
@@ -158,11 +173,7 @@ worker.onmessage = (e: MessageEvent<FromWorker>) => {
     else if (m.t === 'studies') s?.studies(m.value);
     else s?.cursor(m.value);
   }
-};
-worker.onerror = (e) => {
-  broken = e.message || 'the chart engine stopped';
-  for (const s of slots.values()) s.status({ loading: false, error: broken } as ChartStatus);
-};
+}
 
 function call<K extends keyof Calls>(name: K, args: Calls[K]['args']): Promise<Calls[K]['result']> {
   if (broken) return Promise.reject(new Error(broken));
@@ -186,8 +197,6 @@ function releaseChart(chart: HeldChart): void {
   chart.feed.remove();
   send({ t: 'destroy', id: chart.id });
 }
-
-send({ t: 'timeZone', offsetMinutes: -new Date().getTimezoneOffset() });
 
 /**
  * A chart of the script on its preview, made in the worker: `ready` once its bars
@@ -240,12 +249,62 @@ function chartOf(s: Full, size: { width: number; height: number }, dpr: number, 
   return { chart, ready, studyId };
 }
 
-/** Cards waiting for their picture, drawn one at a time. */
+/** Cards the server drew, and the size they were drawn at. */
+const stills = new Map<HTMLElement, string>();
+
+/** A canvas held to a drawing's own size, so its pixels are the screen's; none, to the size of the box it is in. */
+function fit(canvas: HTMLCanvasElement, s: { w: number; h: number; dpr: number } | null): void {
+  canvas.style.width = s ? `${s.w / s.dpr}px` : '';
+  canvas.style.height = s ? `${s.h / s.dpr}px` : '';
+}
+
+/** The size a card's chart is drawn at, in the screen's pixels. */
+function sizeIn(canvas: HTMLCanvasElement): ReturnType<typeof sizeOf> {
+  fit(canvas, null);
+  const r = canvas.getBoundingClientRect();
+  return sizeOf(Math.max(THUMB_MIN.width, r.width), Math.max(THUMB_MIN.height, r.height), devicePixelRatio, DPR_MAX);
+}
+
+/** A card's chart: the server's drawing filled in, or drawn here where it has none. */
+async function picture(card: HTMLElement, s: Listed): Promise<void> {
+  const canvas = card.querySelector('canvas')!;
+  const size = sizeIn(canvas);
+  const key = Object.values(size).join();
+  stills.set(card, key);
+  const drawn = await still(s.id, s.updated, size);
+  // The window was resized meanwhile: another is on its way.
+  if (stills.get(card) !== key) return;
+  if (drawn) {
+    paint(canvas, drawn);
+    fit(canvas, drawn);
+    card.querySelector('.wait')?.remove();
+    return;
+  }
+  stills.delete(card);
+  drawHere(card, s);
+}
+
+/** Drawings are made for one size: at another, those on screen are asked for again, and the rest as they come to it. */
+let resized: ReturnType<typeof setTimeout> | undefined;
+addEventListener('resize', () => {
+  clearTimeout(resized);
+  resized = setTimeout(() => {
+    for (const [card, key] of stills) {
+      if (!card.isConnected || Object.values(sizeIn(card.querySelector('canvas')!)).join() === key) continue;
+      stills.delete(card);
+      seen.observe(card);
+    }
+  }, 200);
+});
+
+/** Cards waiting for a picture made here, one at a time. */
 let line: Promise<void> = Promise.resolve();
 
-function picture(card: HTMLElement, s: Listed): void {
+function drawHere(card: HTMLElement, s: Listed): void {
   const canvas = card.querySelector('canvas')!;
-  const wait = card.querySelector<HTMLElement>('.wait')!;
+  const wait = card.querySelector<HTMLElement>('.wait');
+  // Resized, and the server no longer has it: the one there stays.
+  if (!wait) return;
   line = line.then(async () => {
     try {
       const full = await script(s.id);
@@ -279,7 +338,7 @@ const seen = new IntersectionObserver(
       if (!e.isIntersecting) continue;
       seen.unobserve(e.target);
       const s = listed.find((x) => x.id === (e.target as HTMLElement).dataset.id);
-      if (s) picture(e.target as HTMLElement, s);
+      if (s) void picture(e.target as HTMLElement, s);
     }
   },
   { rootMargin: '200px' },
@@ -354,8 +413,14 @@ order.addEventListener('change', show);
 const dialog = $<HTMLDialogElement>('open');
 const box = $<HTMLDivElement>('o-box');
 let live: { chart: HeldChart; stop: () => void } | null = null;
+/** Takes the server's drawing off the box: see `cover`. */
+let uncover: () => void = () => {};
+/** Scripts opened and closed so far: one that answers late is not put over the one opened since. */
+let opened = 0;
 
 function closeLive(): void {
+  opened += 1;
+  uncover();
   if (!live) return;
   live.stop();
   releaseChart(live.chart);
@@ -402,23 +467,8 @@ function tab(which: 'chart' | 'source'): void {
 }
 for (const b of dialog.querySelectorAll<HTMLButtonElement>('.tabs button')) b.addEventListener('click', () => tab(b.dataset.tab as 'chart' | 'source'));
 
-async function open(id: string): Promise<void> {
-  closeLive();
-  tab('chart');
-  const wait = $('o-wait');
-  wait.textContent = 'Drawing…';
-  wait.hidden = false;
-  if (!dialog.open) dialog.showModal();
-  if (location.hash !== `#${id}`) history.replaceState(history.state, '', `${location.pathname}${location.search}#${id}`);
-  let s: Full;
-  try {
-    s = await script(id);
-  } catch (e) {
-    $('o-name').textContent = 'Not found';
-    $('o-about').textContent = `${errorText(e)}.`;
-    wait.textContent = '';
-    return;
-  }
+/** What the list already says of a script, before its text is in. */
+function describe(s: Listed): void {
   const p = s.preview ?? DEFAULT_PREVIEW;
   const { symbol, venue } = marketName(p.market);
   $('o-name').textContent = s.name;
@@ -428,14 +478,71 @@ async function open(id: string): Promise<void> {
   $('o-when').textContent = s.kind ? 'built into tradoor' : s.created === s.updated ? `shared ${day(s.created)}` : `changed ${day(s.updated)}`;
   $('o-market').textContent = `${symbol} · ${venue} · ${p.timeframe}${p.inputs.length ? ` · settings ${p.inputs.join(', ')}` : ''}`;
   $('o-about').textContent = s.about;
-  $('o-source').textContent = s.source;
   $<HTMLAnchorElement>('o-use').href = s.kind ? `/?indicator=${encodeURIComponent(s.kind)}` : `/?script=${encodeURIComponent(s.id)}`;
+}
+
+/** The server's drawing over the box until the live chart is ready under it; the call that takes it away. */
+function cover(s: Listed): () => void {
+  const r = box.getBoundingClientRect();
+  const canvas = el('canvas', 'cover');
+  let over = false;
+  void still(s.id, s.updated, sizeOf(r.width, r.height, devicePixelRatio, 4)).then((drawn) => {
+    if (over || !drawn) return;
+    paint(canvas, drawn);
+    fit(canvas, drawn);
+    box.append(canvas);
+    $('o-wait').hidden = true;
+  });
+  return () => {
+    over = true;
+    canvas.remove();
+  };
+}
+
+async function open(id: string): Promise<void> {
+  closeLive();
+  tab('chart');
+  const wait = $('o-wait');
+  wait.textContent = 'Drawing…';
+  wait.hidden = false;
+  if (!dialog.open) dialog.showModal();
+  if (location.hash !== `#${id}`) history.replaceState(history.state, '', `${location.pathname}${location.search}#${id}`);
+  const mine = opened;
+  const known = listed.find((x) => x.id === id);
+  $('o-source').textContent = '';
+  if (known) {
+    describe(known);
+    uncover = cover(known);
+  }
+  let s: Full;
+  try {
+    s = await script(id);
+    if (mine !== opened) return;
+  } catch (e) {
+    if (mine !== opened) return;
+    uncover();
+    $('o-name').textContent = 'Not found';
+    $('o-about').textContent = `${errorText(e)}.`;
+    wait.textContent = '';
+    return;
+  }
+  describe(s);
+  $('o-source').textContent = s.source;
   const r = box.getBoundingClientRect();
   const { chart, ready } = chartOf(s, { width: r.width || 800, height: r.height || 400 }, devicePixelRatio, false, box);
   live = { chart, stop: steer(chart) };
   ready.then(
-    () => (wait.hidden = true),
-    (e: unknown) => (wait.textContent = `No chart: ${errorText(e)}`),
+    () => {
+      if (mine !== opened) return;
+      uncover();
+      wait.hidden = true;
+    },
+    (e: unknown) => {
+      if (mine !== opened) return;
+      uncover();
+      wait.textContent = `No chart: ${errorText(e)}`;
+      wait.hidden = false;
+    },
   );
 }
 

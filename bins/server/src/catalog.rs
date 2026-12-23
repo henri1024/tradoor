@@ -25,7 +25,7 @@ use axum::body::Bytes;
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::Mutex;
-use tradoor_venues::{aster, binance, bingx, bitfinex, bitget, bithumb, bitstamp, bitunix, blofin, bybit, coinbase, cryptocom, deribit, gate, hashkey, htx, hyperliquid, kraken, kucoin, lighter, mexc, nado, okx, poloniex, upbit, woofi, Exchange, Product, Venue};
+use tradoor_venues::{aster, binance, bingx, bitfinex, bitget, bithumb, bitstamp, bitunix, blofin, bybit, coinbase, cryptocom, deribit, gate, hashkey, htx, hyperliquid, kraken, kucoin, lighter, mexc, nado, okx, poloniex, upbit, woofi, Exchange, MarketRef, Product, Venue};
 
 const TTL: Duration = Duration::from_secs(30 * 60);
 /// How often `keep_fresh` reads the lists again: their prices and changes are what the
@@ -314,6 +314,23 @@ impl Catalog {
             .collect()
     }
 
+    /// The coin or index a market trades, by its listing.
+    pub async fn base_of(&self, market: &MarketRef) -> Option<String> {
+        self.get().await;
+        let state = self.state.lock().await;
+        let (_, products) = state.as_ref()?.by_venue.iter().find(|(v, _)| *v == market.venue)?;
+        products.iter().find(|p| p.symbol == market.symbol).map(|p| p.base.clone())
+    }
+
+    /// The market a script calls `name` on a chart of `chart` — `bybit-perp`,
+    /// `okx-spot:ETH`, `coinbase-spot@USD` — or none where its venue does not
+    /// list it: the page's `resolveOther` (web/src/lib/other-markets.ts).
+    pub async fn other(&self, name: &str, chart: &MarketRef) -> Option<MarketRef> {
+        self.get().await;
+        let state = self.state.lock().await;
+        other_of(&state.as_ref()?.by_venue, name, chart)
+    }
+
     /// Binance's USDT perpetuals trading now, by symbol, with their order rules: kept from each refresh, and read
     /// on their own (one request, not every exchange's lists) when none are kept yet, just after a start.
     pub async fn perp_rules(&self) -> Arc<HashMap<String, binance::PerpRules>> {
@@ -446,6 +463,45 @@ impl Catalog {
     }
 }
 
+/// A coin's name with others after it made the same: Binance's `1000SHIB` and Bybit's
+/// `SHIB1000` are one coin, and `1INCH` keeps its 1. The page's `coinOf`.
+fn coin_name(base: &str) -> (&str, &str) {
+    let tens = |s: &str| s.len() >= 3 && s.starts_with('1') && s[1..].bytes().all(|b| b == b'0');
+    let digits = base.len() - base.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if tens(&base[..digits]) && base[digits..].starts_with(|c: char| c.is_ascii_uppercase()) {
+        return (&base[digits..], &base[..digits]);
+    }
+    let name = base.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    if tens(&base[name..]) && base[..name].ends_with(|c: char| c.is_ascii_uppercase()) {
+        return (&base[..name], &base[name..]);
+    }
+    (base, "")
+}
+
+fn other_of(by_venue: &[(Venue, Vec<Product>)], name: &str, chart: &MarketRef) -> Option<MarketRef> {
+    let (rest, quote) = name.split_once('@').map_or((name, None), |(r, q)| (r, Some(q)));
+    let (venue, symbol) = rest.split_once(':').map_or((rest, None), |(v, s)| (v, Some(s)));
+    let venue = Venue::parse(venue).filter(|v| v.exchange() != Exchange::Index)?;
+    let of = |v: Venue| by_venue.iter().find(|(x, _)| *x == v).map_or(&[][..], |(_, p)| p.as_slice());
+    let listed = of(venue);
+    if let Some(p) = symbol.and_then(|s| listed.iter().find(|p| p.symbol == s)) {
+        return MarketRef::new(venue, &p.symbol);
+    }
+    let mine = of(chart.venue).iter().find(|p| p.symbol == chart.symbol);
+    // A coin named is taken with or without a multiplier: PEPE finds 1000PEPE.
+    let bare = symbol.is_some();
+    let coin = coin_name(symbol.or(mine.map(|p| p.base.as_str()))?);
+    let quote = quote.or(mine.map(|p| p.quote.as_str()));
+    // The quote asked for, else the chart's, then the dollars in order, then anything.
+    let rank = |p: &Product| if Some(p.quote.as_str()) == quote { 0 } else { ["USDT", "USD", "USDC"].iter().position(|q| *q == p.quote).map_or(4, |i| i + 1) };
+    listed
+        .iter()
+        .filter(|p| if bare { coin_name(&p.base).0 == coin.0 } else { coin_name(&p.base) == coin })
+        // The first of the best; of two alike, the one spelled as the chart's.
+        .min_by_key(|p| (rank(p), p.symbol != chart.symbol))
+        .and_then(|p| MarketRef::new(venue, &p.symbol))
+}
+
 /// The compact catalogue: each venue's markets as rows of `COLUMNS`, the
 /// turnover to four figures and the change to two decimals, as shown.
 fn wire_of(updated_at: i64, venues: &[VenueStatus], by_venue: &[(Venue, Vec<Product>)]) -> serde_json::Value {
@@ -496,6 +552,26 @@ fn compress(plain: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    #[test]
+    fn a_script_finds_another_market_as_the_page_does() {
+        let product = |venue: Venue, symbol: &str, base: &str, quote: &str| Product { market: format!("{}:{symbol}", venue.id()), venue: venue.id(), symbol: symbol.into(), base: base.into(), quote: quote.into(), kind: "perp", native: None, name: None, price_decimals: None, quote_volume_24h: None, last_price: None, change_pct: None, class: None };
+        let list = [
+            (Venue::BinancePerp, vec![product(Venue::BinancePerp, "BTCUSDT", "BTC", "USDT"), product(Venue::BinancePerp, "1000PEPEUSDT", "1000PEPE", "USDT")]),
+            (Venue::BybitPerp, vec![product(Venue::BybitPerp, "BTCUSDC", "BTC", "USDC"), product(Venue::BybitPerp, "BTCUSDT", "BTC", "USDT"), product(Venue::BybitPerp, "PEPE1000USDT", "PEPE1000", "USDT")]),
+            (Venue::CoinbaseSpot, vec![product(Venue::CoinbaseSpot, "BTCUSDT", "BTC", "USDT"), product(Venue::CoinbaseSpot, "BTCUSD", "BTC", "USD")]),
+        ];
+        let other = |name: &str, chart: &str| other_of(&list, name, &MarketRef::parse(chart).unwrap()).map(|m| m.to_string());
+        assert_eq!(other("bybit-perp", "binance-perp:BTCUSDT").as_deref(), Some("bybit-perp:BTCUSDT"));
+        assert_eq!(other("bybit-perp:BTCUSDC", "binance-perp:BTCUSDT").as_deref(), Some("bybit-perp:BTCUSDC"));
+        assert_eq!(other("coinbase-spot@USD", "binance-perp:BTCUSDT").as_deref(), Some("coinbase-spot:BTCUSD"));
+        assert_eq!(other("bybit-perp", "binance-perp:1000PEPEUSDT").as_deref(), Some("bybit-perp:PEPE1000USDT"));
+        assert_eq!(other("binance-perp:PEPE", "bybit-perp:BTCUSDT").as_deref(), Some("binance-perp:1000PEPEUSDT"));
+        assert_eq!(other("coinbase-spot:ETH", "binance-perp:BTCUSDT"), None);
+        assert_eq!(other("nowhere-perp", "binance-perp:BTCUSDT"), None);
+        assert_eq!([coin_name("1INCH"), coin_name("1000SHIB"), coin_name("SHIB1000"), coin_name("BTC")], [("1INCH", ""), ("SHIB", "1000"), ("SHIB", "1000"), ("BTC", "")]);
+    }
+
     #[test]
     fn a_coin_is_its_symbol_less_the_quote() {
         assert_eq!(super::coin_of("BTCUSDT"), "BTC");

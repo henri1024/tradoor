@@ -56,6 +56,7 @@ mod relay;
 mod rule_watch;
 mod research;
 mod session;
+mod showcase;
 mod signals;
 mod span;
 mod telegram;
@@ -361,7 +362,8 @@ async fn main() -> anyhow::Result<()> {
                 presence,
                 data: DataDir::new(&cli.data_dir),
                 catalog,
-                relay: relay::Relay::new(doh)?,
+                showcase: Arc::default(),
+                relay: relay::Relay::new(doh.clone())?,
                 limits: Arc::new(limits::Limits::default()),
                 indices,
                 training,
@@ -371,6 +373,7 @@ async fn main() -> anyhow::Result<()> {
                 messenger,
                 local,
             };
+            showcase::start(state.clone(), &doh)?;
             let app = api::router(state, cli.data_dir.clone(), cli.web_dir.clone());
             let listener = tokio::net::TcpListener::bind(cli.bind).await.with_context(|| format!("binding {}", cli.bind))?;
             tracing::info!(addr = %cli.bind, "listening");

@@ -159,8 +159,9 @@ unsafe fn numbers<'a>(ptr: *const f64, len: usize) -> &'a [f64] {
     if ptr.is_null() || len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, len) } }
 }
 
-/// What a script draws, as the text and numbers the chart engine reads.
-fn drawing(out: &Output, n: usize) -> (String, Vec<f64>) {
+/// What a script draws, as the text and numbers the chart engine reads (the
+/// server's too, for the Community's cards: bins/server showcase).
+pub fn drawing(out: &Output, n: usize) -> (String, Vec<f64>) {
     let mut t = String::new();
     row(&mut t, "pane", &[&u8::from(out.own_pane)]);
     let mut values = Vec::with_capacity((out.plots.len() + out.marks.len()) * n);
