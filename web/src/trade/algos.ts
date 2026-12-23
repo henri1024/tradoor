@@ -24,7 +24,7 @@
  * orders stay on the exchange.
  */
 import { baseOf, isSpot, SPOT_QUOTE, type AlgoSpec, type AlgoState, type Books, type Condition, type FromWorker, type Guards, type MarketInfo } from './protocol';
-import { guard, SPOT_REDUCE, TF_MS, throttle, type Candle, type Child, type Conn } from './venues/common';
+import { guard, SPOT_REDUCE, TF_MS, throttle, unanswered, type Candle, type Child, type Conn } from './venues/common';
 
 /** A size summed from fills, in words: 0.018, not 0.018000000000000002. */
 const amt = (n: number): string => String(+n.toFixed(8));
@@ -70,17 +70,6 @@ function spotShort(c: Conn, coin: string, buy: boolean, size: number, worth: num
 const MIN_MOVE_MS = 400;
 /** How long an order just placed counts as resting while the exchange has not shown it. */
 const PENDING_MS = 5_000;
-
-/**
- * An error that leaves it open whether the exchange took the order: no answer came, rather than a refusal. Such
- * an order is kept and looked for, as one placed, until the account shows it or the wait runs out: sent again
- * unseen, a TWAP slice or a chase's order whose answer was lost could fill twice.
- */
-export const unanswered = (no: string): boolean =>
-  // Each venue's words for it: Bitget and Gate "did not answer in 10 s", Hyperliquid's socket "No answer … in 10 s"
-  // and "The connection closed", a gateway's 5xx ("Hyperliquid answered 502"), the browser's own failed fetch
-  // (Chrome "Failed to fetch", Safari "Load failed", Firefox "NetworkError").
-  /could not be reached|did not answer|no answer|connection closed|line to \w+ closed: check|answered 5\d\d|timed? ?out|failed to fetch|load failed|network/i.test(no);
 
 abstract class Algo {
   state: AlgoState;

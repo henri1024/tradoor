@@ -26,7 +26,7 @@ import { PARTNER } from '../partner';
 import { baseOf, isSpot, spotPair, type AccountRef, type Fill, type FundingPay, type Guards, type Holding, type Link, type MarketInfo, type Network, type OpenOrder, type OrderRequest, type PastOrder, type Position } from '../protocol';
 import { midOf, reprice } from '../reprice';
 import { carry, hmac256b64, queryOf } from './rest';
-import { childOf, emptyState, Follows, guard, isPartial, marketBound, num, partialSize, SPOT_REDUCE, SPOT_UNREAD, spotRefusal, throttle, TF_MS, type Candle, type Child, type Conn, type Env, type Hub } from './common';
+import { childOf, emptyState, Follows, guard, isPartial, marketBound, num, ownFault, partialSize, SPOT_REDUCE, SPOT_UNREAD, spotRefusal, throttle, TF_MS, type Candle, type Child, type Conn, type Env, type Hub } from './common';
 
 export const BITGET: Record<Network, { ws: string; app: string }> = {
   mainnet: { ws: 'wss://ws.bitget.com/v3/ws', app: 'https://www.bitget.com' },
@@ -179,6 +179,8 @@ const loginWords = (m: any) => (String(m.code) === '30011' ? 'Bitget does not kn
 /** Bitget's refusals in words, where its own are terse. */
 const WORDS: Record<string, string> = {
   '12001': 'Not enough balance for it',
+  '25000': ownFault('Bitget'),
+  '25001': ownFault('Bitget'),
   '40762': 'Larger than the balance allows',
   '45110': "Under Bitget's smallest order for this market",
   '43027': "Under Bitget's smallest order for this market",
@@ -981,6 +983,12 @@ export class BitgetConn implements Conn {
   /** One request: its answer, or Bitget's refusal in words. A request is never sent twice. */
   private async request(topic: string, args: object[], partner: boolean, coin = ''): Promise<{ error: string | null; data: any }> {
     if (this.ref.mode !== 'trade') return { error: 'Watching only: this account has no API key', data: null };
+    // The key is read for each, though a socket logged in needs it no more: locked keys trade nothing, and one used stays open.
+    try {
+      await this.creds();
+    } catch (e) {
+      return { error: e instanceof Error ? e.message : String(e), data: null };
+    }
     if (this.stopped) this.subscribe();
     // The socket if it is logged in, or is within 100 ms; else REST, through tradoor's server. Never both: a request sent on the socket is not sent again.
     const up = await Promise.race([this.ready.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), SOCKET_WAIT_MS))]);

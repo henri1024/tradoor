@@ -115,6 +115,20 @@ export interface Child {
 
 export const emptyState = (): AccountState => ({ value: 0, marginUsed: 0, notional: 0, withdrawable: 0, positions: [], orders: [], fills: [], assetData: {}, at: 0 });
 
+/**
+ * An error that leaves it open whether the exchange took the order: no answer came, or the exchange does not know
+ * itself. Such an order is kept and looked for, as one placed, until the account shows it or the wait runs out:
+ * sent again unseen, a TWAP slice or a chase's order whose answer was lost could fill twice.
+ */
+export const unanswered = (no: string): boolean =>
+  // Each venue's words for it: the API-key exchanges' "check the order before sending it again", Hyperliquid's socket
+  // "No answer … in 10 s" and "The connection closed", a gateway's 5xx ("Hyperliquid answered 502"), the browser's own
+  // failed fetch (Chrome "Failed to fetch", Safari "Load failed" and "The network connection was lost", Firefox "NetworkError").
+  /check the order before|could not be reached|did not answer|no answer|connection closed|answered 5\d\d|timed? ?out|failed to fetch|load failed|networkerror|network connection/i.test(no);
+
+/** An exchange's fault of its own, after which it does not say whether the order was taken. */
+export const ownFault = (exchange: string): string => `${exchange} had a fault of its own and may have taken it all the same: check the order before sending it again`;
+
 export const num = (v: unknown): number => (v === null || v === undefined || v === '' ? 0 : Number(v));
 
 /** Why an order may not go, or null: its size, the venue's smallest order, the person's limits. */

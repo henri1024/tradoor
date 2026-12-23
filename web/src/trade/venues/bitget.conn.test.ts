@@ -8,6 +8,7 @@ import { assert, assertEquals } from 'jsr:@std/assert';
 import { PARTNER } from '../partner.ts';
 import { DEFAULT_GUARDS, type AccountRef, type OrderRequest } from '../protocol.ts';
 import { BitgetConn } from './bitget.ts';
+import { unanswered } from './common.ts';
 
 // Timers the connection keeps (its throttled notices, a request's timeout) outlive a test by design.
 const test = (name: string, fn: () => Promise<void> | void) => Deno.test({ name, fn, sanitizeOps: false, sanitizeResources: false });
@@ -175,6 +176,41 @@ test("Bitget's refusal comes back in words", async () => {
   assertEquals(await c.place(order({ reduceOnly: true })), 'Reduce only, and there is no position for it to reduce');
   const { c: d } = conn((m) => ({ event: 'error', id: m.id, code: '99999', msg: 'something new' }));
   assertEquals(await d.place(order({})), 'something new (99999)');
+});
+
+test('locked keys send nothing, though the socket is still logged in, and say so', async () => {
+  const { c, sent, rest } = conn();
+  c.onMessage(push('order', [{ symbol: 'BTCUSDT', orderId: '777', side: 'buy', orderType: 'limit', price: '44000', qty: '0.01', cumExecQty: '0', orderStatus: 'live' }]));
+  const said: string[] = [];
+  c.hub.env.activity = () => (state: string) => void said.push(state);
+  c.hub.env.secret = async () => Promise.reject(new Error('locked'));
+  const LOCKED = 'The keys are locked: unlock them to trade';
+  const o = c.state.orders[0];
+  assertEquals(await c.place(order({})), LOCKED);
+  assertEquals(await c.place(order({ kind: 'market' })), LOCKED);
+  assertEquals(await c.move(o, 43_950), LOCKED);
+  assertEquals(await c.cancel([{ coin: 'BTC', oid: o.oid }]), LOCKED);
+  assertEquals([sent, rest], [[], []]);
+  assertEquals(said, Array(4).fill(['sent', 'refused']).flat());
+});
+
+test('each order reads the key once more, which is what keeps the keys open while trading', async () => {
+  const { c, sent } = conn();
+  let read = 0;
+  const bytes: Uint8Array[] = [];
+  c.hub.env.secret = async () => (read++, bytes.push(new TextEncoder().encode('{"k":"k","s":"s","p":"p"}')), bytes.at(-1));
+  await c.place(order({}));
+  await c.place(order({ kind: 'market' }));
+  assertEquals([sent.length, read], [2, 2]);
+  assert(bytes.every((b) => b.every((x) => x === 0)), 'the key left in memory');
+});
+
+test('a fault of Bitget’s own leaves it open whether the order was taken, and is not read as a refusal', async () => {
+  for (const code of ['25000', '25001']) {
+    const { c } = conn((m) => ({ event: 'error', id: m.id, code, msg: 'whatever it says' }));
+    const no = await c.place(order({}));
+    assert(/check the order before sending it again/.test(no) && unanswered(no), no);
+  }
 });
 
 test('an order is cancelled and moved on the socket; a TP / SL over REST, as Bitget keeps them apart', async () => {
