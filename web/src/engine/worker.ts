@@ -7,6 +7,7 @@ import init, { ChartEngine, LiveFeedEngine as WasmFeed, bar_start as wasmBarStar
 import wasmUrl from '../wasm/pkg/tradoor_wasm_bg.wasm?url';
 import secondsUrl from './seconds.ts?worker&url';
 import keptUrl from './kept.ts?worker&url';
+import ratioUrl from './ratio.ts?worker&url';
 import { decimalsOf, MAX_PRICE_DECIMALS } from '../lib/format';
 import { demoHit } from '../lib/demo';
 import { same } from '../lib/same';
@@ -229,9 +230,10 @@ async function openChartSeries(market: string, tf: TfInfo): Promise<CandleSeries
   if (!legs) return openSeries(market, tf.base, tf.interval);
   const [a, b] = await Promise.all(legs.map((leg) => openSeries(leg, tf.base, tf.interval)));
   const fold = (c: Cols) => foldNow(tf.timeframe, c);
-  // Loaded only here: a chart of one market never pays for it.
-  const { RatioSeries } = await import('./ratio');
-  return new RatioSeries([a!, b!], tf.timeframe, fold, (leg, bars) => baseBars(leg, tf, bars));
+  // A file of its own too: a chart of one market never pays for it.
+  await import(/* @vite-ignore */ ratioUrl);
+  const { tradoorRatio } = self as unknown as { tradoorRatio: typeof RatioSeries };
+  return new tradoorRatio([a!, b!], tf.timeframe, fold, (leg, bars) => baseBars(leg, tf, bars));
 }
 
 /**

@@ -175,3 +175,6 @@ export class RatioSeries implements CandleSeries {
     for (const listener of [...this.listeners]) listener();
   }
 }
+
+// Bundled as a file of its own (worker.ts), which keeps no exports: the engine finds it here.
+(self as unknown as { tradoorRatio: typeof RatioSeries }).tradoorRatio = RatioSeries;
