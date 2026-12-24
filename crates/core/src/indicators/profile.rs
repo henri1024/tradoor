@@ -460,9 +460,13 @@ pub fn build_volume_delta_profile(input: &ProfileWindowInput<'_>) -> VolumeDelta
             if c.volume > 0.0 {
                 mc_active_count += 1;
                 match fp {
-                    None => {
+                    None if is_closed => {
                         missing_active += 1;
                     }
+                    // The recorder flushes only completed minutes. A missing forming
+                    // minute is not a hole in recorded history; it simply has not
+                    // become a persisted footprint yet.
+                    None => {}
                     Some(_) if is_closed && is_partial_minute(fp_vol, c.volume) => {
                         partial_active += 1;
                     }
@@ -512,7 +516,8 @@ pub fn build_volume_delta_profile(input: &ProfileWindowInput<'_>) -> VolumeDelta
         return VolumeDeltaProfile::empty(coverage);
     }
 
-    let show_delta = coverage == ProfileCoverage::RecordedTrades;
+    let show_delta = fp_active_count > 0
+        && matches!(coverage, ProfileCoverage::RecordedTrades | ProfileCoverage::PartialHistory);
 
     // Determine price range [lo, hi] from candles in the window and footprint levels.
     let mut lo = f64::INFINITY;
@@ -592,23 +597,36 @@ pub fn build_volume_delta_profile(input: &ProfileWindowInput<'_>) -> VolumeDelta
             if mc_covers_all {
                 let mut m = expected_start;
                 while m < expected_end {
-                    let is_closed = m < closed_end;
                     let fp = fp_slice.binary_search_by_key(&m, |x| x.at).ok().map(|i| &fp_slice[i]);
                     let mc = mc_slice.binary_search_by_key(&m, |c| c.open_time).ok().map(|i| &mc_slice[i]);
                     match (fp, mc) {
-                        (Some(f), Some(c)) if !(is_closed && is_partial_minute(f.total_volume(), c.volume)) => {
+                        (Some(f), Some(c)) => {
                             for &(price, b, s) in &f.levels {
                                 let r = bucket_of(price);
-                                buy[r] += b + s;
+                                buy[r] += b;
+                                sell[r] += s;
+                            }
+                            // Candle volume not explained by recorded trades is only
+                            // added as balanced volume, so it cannot invent delta.
+                            let residual = (c.volume - f.total_volume()).max(0.0);
+                            if residual > 0.0 {
+                                let low = c.low.max(lo_aligned);
+                                let high = c.high.min(lo_aligned + num_rows as f64 * step);
+                                spread(&mut buy, low, high, residual / 2.0, lo_aligned, step);
+                                spread(&mut sell, low, high, residual / 2.0, lo_aligned, step);
                             }
                         }
-                        (_, Some(c)) if c.volume > 0.0 => {
-                            spread(&mut buy, c.low.max(lo_aligned), c.high.min(lo_aligned + num_rows as f64 * step), c.volume, lo_aligned, step);
+                        (None, Some(c)) if c.volume > 0.0 => {
+                            let low = c.low.max(lo_aligned);
+                            let high = c.high.min(lo_aligned + num_rows as f64 * step);
+                            spread(&mut buy, low, high, c.volume / 2.0, lo_aligned, step);
+                            spread(&mut sell, low, high, c.volume / 2.0, lo_aligned, step);
                         }
                         (Some(f), None) => {
                             for &(price, b, s) in &f.levels {
                                 let r = bucket_of(price);
-                                buy[r] += b + s;
+                                buy[r] += b;
+                                sell[r] += s;
                             }
                         }
                         _ => {}
@@ -616,20 +634,38 @@ pub fn build_volume_delta_profile(input: &ProfileWindowInput<'_>) -> VolumeDelta
                     m += MINUTE;
                 }
             } else if cc_covers_all {
+                // Keep recorded buy/sell flow even when only chart candles are
+                // available to fill volume gaps. Estimated remainder is balanced.
+                for fp in fp_slice {
+                    for &(price, b, s) in &fp.levels {
+                        let r = bucket_of(price);
+                        buy[r] += b;
+                        sell[r] += s;
+                    }
+                }
                 for c in cc_slice {
                     let overlap_start = c.open_time.max(input.start);
                     let overlap_end = (c.open_time + cc_bar_ms).min(cutoff);
                     let share = (overlap_end - overlap_start).max(0) as f64 / cc_bar_ms as f64;
                     let volume = c.volume * share;
-                    if volume > 0.0 {
-                        spread(&mut buy, c.low.max(lo_aligned), c.high.min(lo_aligned + num_rows as f64 * step), volume, lo_aligned, step);
+                    let recorded = slice_minutes(fp_slice, overlap_start, overlap_end)
+                        .iter()
+                        .map(MinuteFootprint::total_volume)
+                        .sum::<f64>();
+                    let residual = (volume - recorded).max(0.0);
+                    if residual > 0.0 {
+                        let low = c.low.max(lo_aligned);
+                        let high = c.high.min(lo_aligned + num_rows as f64 * step);
+                        spread(&mut buy, low, high, residual / 2.0, lo_aligned, step);
+                        spread(&mut sell, low, high, residual / 2.0, lo_aligned, step);
                     }
                 }
             } else {
                 for fp in fp_slice {
                     for &(price, b, s) in &fp.levels {
                         let r = bucket_of(price);
-                        buy[r] += b + s;
+                        buy[r] += b;
+                        sell[r] += s;
                     }
                 }
             }
@@ -889,7 +925,28 @@ mod tests {
         assert_eq!(complete.coverage, ProfileCoverage::RecordedTrades);
         assert!(complete.show_delta);
 
-        // Missing minute with non-zero candle volume -> PartialHistory, delta hidden.
+        // A forming minute has not been flushed to the footprint endpoint yet.
+        // Its absence must not hide recorded delta from completed minutes.
+        let forming = build_volume_delta_profile(&ProfileWindowInput {
+            start: t0,
+            end: t0 + 2 * MINUTE,
+            settled_at: t0 + MINUTE + 30_000,
+            loading: false,
+            source_grid: 0.1,
+            tick: 0.1,
+            by_ticks: true,
+            rows: 1,
+            value_area_pct: 0.7,
+            minutes: &fp,
+            minute_candles: &[mc(t0, 100.0, 100.1, 7.0), mc(t0 + MINUTE, 100.0, 100.2, 10.0)],
+            chart_candles: &[],
+            chart_bar_ms: MINUTE,
+        });
+        assert_eq!(forming.coverage, ProfileCoverage::RecordedTrades);
+        assert!(forming.show_delta);
+        assert!((forming.total_volume - 7.0).abs() < 1e-9, "the forming minute is not implied as recorded");
+
+        // Missing minute with non-zero candle volume -> partial history, but recorded delta remains visible.
         let mcs_active = vec![mc(t0, 100.0, 100.1, 7.0), mc(t0 + MINUTE, 100.0, 100.2, 10.0)];
         let partial = build_volume_delta_profile(&ProfileWindowInput {
             start: t0,
@@ -907,10 +964,11 @@ mod tests {
             chart_bar_ms: MINUTE,
         });
         assert_eq!(partial.coverage, ProfileCoverage::PartialHistory);
-        assert!(!partial.show_delta);
+        assert!(partial.show_delta);
         assert!((partial.total_volume - 17.0).abs() < 1e-9);
+        assert!((partial.total_delta - 3.0).abs() < 1e-9, "estimated volume must add no delta");
 
-        // Partial bucket (footprint has 2.0 out of 20.0 candle volume) -> PartialHistory, delta hidden.
+        // Partial bucket -> estimate the missing volume without changing recorded delta.
         let mcs_partial_bucket = vec![mc(t0, 100.0, 100.1, 20.0)];
         let partial_bucket = build_volume_delta_profile(&ProfileWindowInput {
             start: t0,
@@ -928,7 +986,30 @@ mod tests {
             chart_bar_ms: MINUTE,
         });
         assert_eq!(partial_bucket.coverage, ProfileCoverage::PartialHistory);
-        assert!(!partial_bucket.show_delta);
+        assert!(partial_bucket.show_delta);
+        assert!((partial_bucket.total_volume - 20.0).abs() < 1e-9);
+        assert!((partial_bucket.total_delta - 3.0).abs() < 1e-9);
+
+        // Chart-candle fallback must also keep recorded delta and balance its estimate.
+        let chart_fallback = build_volume_delta_profile(&ProfileWindowInput {
+            start: t0,
+            end: t0 + 5 * MINUTE,
+            settled_at: t0 + 4 * MINUTE,
+            loading: false,
+            source_grid: 0.1,
+            tick: 0.1,
+            by_ticks: true,
+            rows: 1,
+            value_area_pct: 0.7,
+            minutes: &fp,
+            minute_candles: &[],
+            chart_candles: &[mc(t0, 100.0, 100.1, 30.0)],
+            chart_bar_ms: 5 * MINUTE,
+        });
+        assert_eq!(chart_fallback.coverage, ProfileCoverage::PartialHistory);
+        assert!(chart_fallback.show_delta);
+        assert!((chart_fallback.total_volume - 24.0).abs() < 1e-9);
+        assert!((chart_fallback.total_delta - 3.0).abs() < 1e-9);
 
         // No footprint, candles cover whole range -> EstimatedVolume, delta hidden.
         let estimated = build_volume_delta_profile(&ProfileWindowInput {
