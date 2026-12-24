@@ -75,7 +75,7 @@ test('an open order is in coins, what is left of it, post-only; finished, it goe
   assertEquals([o!.coin, o!.buy, o!.price, o!.size, o!.origSize, o!.kind, o!.tif, o!.reduceOnly, o!.cloid, o!.time], ['BTC', true, 44_000, 0.006, 0.01, 'Limit', 'Alo', false, 't-td1', 1_700_000_000_123]);
   c.onMessage(update('futures.orders', [{ ...ORDER, left: 0, status: 'finished', finish_as: 'filled', finish_time_ms: 1_700_000_005_000 }]));
   assertEquals(state().orders, []);
-  assertEquals([c.closed[0].status, c.closed[0].statusTime], ['filled', 1_700_000_005_000]);
+  assertEquals([c.lists.closed[0].status, c.lists.closed[0].statusTime], ['filled', 1_700_000_005_000]);
 });
 
 test('a sell is negative contracts, a market order has price 0, reduce-only and close both reduce', () => {
@@ -255,10 +255,44 @@ test("an algo's orders: placed each by its own text, moved and cancelled by the 
   await c.childMove(kid('t-a', 44_050), null);
   await c.childCancel([kid('t-a', 0)], null);
   assertEquals(sent.slice(2).map((m) => [m.channel, m.payload.req_param]), [
-    ['futures.order_amend', { order_id: '901', price: '44050.0', size: 20 }],
+    ['futures.order_amend', { order_id: '901', price: '44050.0' }],
     ['futures.order_cancel', { order_id: '901' }],
   ]);
   assertEquals(await c.childMove(kid('t-gone', 1), null), 'That order is no longer open');
+});
+
+test("an algo asks what became of an order nothing was heard of: by its text, then among those that are over, and it is not there once it was in neither twice", async () => {
+  const { c } = conn();
+  const kid = { id: 't-a', coin: 'BTC', buy: true, size: 0.002, price: 44_000, tif: 'Gtc' as const, reduceOnly: false };
+  await c.childPlace([kid], null);
+  const none = { error: 'Gate has no such order', data: null };
+  let over: any = { error: null, data: [] };
+  const asked: any[] = [];
+  c.rest = async (method: string, path: string, params: any) => (asked.push([method, path, params]), path === '/orders' ? over : none);
+  assertEquals(await c.childLook(kid), 'unanswered');
+  assertEquals(asked, [['GET', '/orders/t-a', undefined], ['GET', '/orders', { status: 'finished', contract: 'BTC_USDT', limit: 100 }]]);
+  over = { error: "tradoor's server did not answer in 15 s", data: null };
+  assertEquals(await c.childLook(kid), 'unanswered');
+  const now = Date.now;
+  Date.now = () => now() + 3000;
+  try {
+    over = { error: null, data: [] };
+    assertEquals(await c.childLook(kid), 'absent');
+  } finally {
+    Date.now = now;
+  }
+  over = { error: null, data: [{ ...ORDER, id_string: '901', text: 't-a', size: 20, left: 5, fill_price: '43990', status: 'finished', finish_as: 'cancelled' }] };
+  assertEquals(await c.childLook(kid), 'over');
+  assertEquals([c.childState(kid).open, c.childState(kid).filled, c.childState(kid).avg, c.childState(kid).sure], [false, 0.0015, 43_990, true]);
+});
+
+test("an algo's order Gate's id is not known of yet is asked for before it is cancelled", async () => {
+  const { c, sent } = conn();
+  const kid = { id: 't-a', coin: 'BTC', buy: true, size: 0.002, price: 44_000, tif: 'Gtc' as const, reduceOnly: false };
+  await c.childPlace([kid], null);
+  c.rest = async () => ({ error: null, data: { ...ORDER, id_string: '901', text: 't-a', size: 20, left: 20, status: 'open' } });
+  assertEquals(await c.childCancel([kid], null), null);
+  assertEquals(sent.slice(1).map((m) => [m.channel, m.payload.req_param]), [['futures.order_cancel', { order_id: '901' }]]);
 });
 
 test("every order tradoor places on Gate's socket carries its channel id: an entry of each kind and an algo's", async () => {

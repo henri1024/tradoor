@@ -178,3 +178,17 @@ test('funding: a bill of its kind, in coins', () => {
   assertEquals(readFunding({ instId: 'BTC-USDT-SWAP', type: '8', balChg: '-0.375', sz: '2', ts: '1700000000000' }, of), { coin: 'BTC', time: 1_700_000_000_000, amount: -0.375, rate: NaN, size: 0.02 });
   assertEquals(readFunding({ instId: 'BTC-USDT-SWAP', type: '2', balChg: '-1', sz: '2', ts: '1' }, of), null);
 });
+
+test('two lists of positions on their way at once that differ: one more is read, and only then', () => {
+  const { c } = rig('okx') as any;
+  let read = 0;
+  c.refresh = () => read++;
+  const of = (size: number): any => [['p1', { coin: 'BTC', size, side: 'long', entry: 45_000, value: 0, pnl: 0, roe: 0, liquidation: null, leverage: 10, cross: true, margin: 0, funding: 0 }]];
+  c.hold(of(0.03), { asked: c.asking() });
+  const [a, b] = [c.asking(), c.asking()];
+  c.hold(of(0.03), { asked: a });
+  c.hold(of(0.02), { asked: b });
+  assertEquals(read, 1);
+  c.hold(of(0.01), { asked: c.asking() });
+  assertEquals(read, 1);
+});

@@ -219,7 +219,8 @@ async function run(name: Name, seed: number, nature: Nature, steps: number): Pro
       for (const side of SIDES) if (fullOf(x, side).most > 1) tell(`more than one TP or SL for the whole ${side}`);
       // A close the book had too little for leaves the rest, and that is said.
       const last = acts.at(-1);
-      const open = /Still open|could not be read after/;
+      // Nor is a cancel the exchange refused twice left unsaid, among what else came of it.
+      const open = /Still open|could not be read after|by chance/;
       if (last?.kill && !said.some((v) => v && open.test(v)) && said.every((v) => !v || FAIR.test(v)) && !notes.length && (x.pos.long.size || x.pos.short.size || x.orders.size || x.algos.size)) tell(`the kill switch left ${x.pos.long.size}/${x.pos.short.size}, ${x.orders.size} orders, ${x.algos.size} stops`);
       if (rough || acts.length !== 1) continue;
       const a = acts[0]!;

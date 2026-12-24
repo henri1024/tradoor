@@ -26,7 +26,8 @@ import { PARTNER } from '../partner';
 import { baseOf, isSpot, spotPair, type AccountRef, type Fill, type FundingPay, type Guards, type Holding, type Link, type MarketInfo, type Network, type OpenOrder, type OrderRequest, type PastOrder, type Position } from '../protocol';
 import { midOf, reprice } from '../reprice';
 import { carry, hmac256b64, queryOf } from './rest';
-import { childOf, emptyState, Follows, guard, isPartial, marketBound, num, ownFault, partialSize, SPOT_REDUCE, SPOT_UNREAD, spotRefusal, throttle, TF_MS, type Candle, type Child, type Conn, type Env, type Hub } from './common';
+import { emptyState, ENDED, Follows, guard, isPartial, marketBound, notNow, num, ownFault, partialSize, SPOT_REDUCE, SPOT_UNREAD, spotRefusal, throttle, TF_MS, type Candle, type Child, type ChildNow, type Conn, type Env, type Hub, type Look } from './common';
+import { Kids, noneOr, OrderLists, Turns, type Asked } from './lists';
 
 export const BITGET: Record<Network, { ws: string; app: string }> = {
   mainnet: { ws: 'wss://ws.bitget.com/v3/ws', app: 'https://www.bitget.com' },
@@ -486,6 +487,9 @@ const clientOid = () => `td${Date.now().toString(36)}${crypto.getRandomValues(ne
 const TIF_IN: Record<string, string> = { Gtc: 'gtc', Alo: 'post_only', Ioc: 'ioc' };
 const TIF_OUT: Record<string, string> = { gtc: 'Gtc', post_only: 'Alo', ioc: 'Ioc', fok: 'Ioc' };
 const yes = (v: unknown) => String(v).toLowerCase() === 'yes';
+/** An order's states: on the book, and over. */
+const LIVE = /^(new|live|partially_filled)$/;
+const OVER = /^(filled|cancell?ed|rejected|expired)$/;
 
 export class BitgetConn implements Conn {
   state = emptyState();
@@ -510,10 +514,16 @@ export class BitgetConn implements Conn {
   private positions = new Map<string, Position & { posSide: string }>();
   /** Standing in for the socket's streams while it will not log in. */
   private poller = 0;
-  private open = new Map<string, OpenOrder>();
+  private lists = new OrderLists();
+  private open = this.lists.open;
   private exitsOpen = new Map<string, OpenOrder>();
-  /** Orders seen leaving the open list this session, newest first (at most 100). */
-  private closed: PastOrder[] = [];
+  /** The same of what else is read whole: an older answer landing later is dropped. */
+  private turns = { exits: new Turns(), positions: new Turns(), balance: new Turns() };
+  /** Algos' orders, by client id. */
+  private kids = new Kids();
+  /** The account to be read again, as a part of it was not answered; how often that was so in a row. */
+  private again = 0;
+  private unread = 0;
   private hedge = false;
   /** Each market's leverage and margin as set on Bitget (its account settings), by symbol: a coin with no position open keeps what was set. */
   private setUp = new Map<string, { leverage: number; cross: boolean }>();
@@ -577,6 +587,8 @@ export class BitgetConn implements Conn {
     clearInterval(this.poller);
     this.poller = 0;
     clearTimeout(this.timer);
+    clearTimeout(this.again);
+    this.again = 0;
     clearInterval(this.ping);
     this.ws?.close();
     this.ws = null;
@@ -597,12 +609,13 @@ export class BitgetConn implements Conn {
   }
 
   private async readBalance() {
-    if (!this.stopped && this.ref.mode === 'trade') this.readAssets(await this.rest('GET', '/api/v3/account/assets', {}).catch(() => null));
+    const n = this.turns.balance.ask();
+    if (!this.stopped && this.ref.mode === 'trade') this.readAssets(await this.rest('GET', '/api/v3/account/assets', {}).catch(() => null), n);
   }
 
   /** The balance as REST answers it. */
-  private readAssets(a: any) {
-    if (a && !a.error && a.data) this.readAccount({ ...a.data, totalEquity: a.data.accountEquity, coin: a.data.assets }, true);
+  private readAssets(a: any, n: number) {
+    if (a && !a.error && a.data && this.turns.balance.takes(n)) this.readAccount({ ...a.data, totalEquity: a.data.accountEquity, coin: a.data.assets }, true);
   }
 
   private async connect() {
@@ -624,9 +637,9 @@ export class BitgetConn implements Conn {
     clearInterval(this.poller);
     this.poller = 0;
     // What the socket does not push on subscribing: the orders and TP / SL already open, the latest fills, and the
-    // leverage each market is set to.
-    void this.snapshot(false, true);
+    // leverage each market is set to. Asked for after it, so nothing falls between the two.
     sock.send(JSON.stringify({ op: 'subscribe', args: ['account', 'position', 'order', 'fill'].map((topic) => ({ instType: 'UTA', topic })).concat([{ instType: 'UTA', topic: 'strategy-order', symbol: 'default' } as never]) }));
+    void this.snapshot(false, true);
     clearInterval(this.ping);
     // With each ping the balance read again too: Bitget's account push does not come for every move.
     this.ping = setInterval(() => sock.readyState === WebSocket.OPEN && (sock.send('ping'), this.balanceSoon()), 25_000) as unknown as number;
@@ -649,6 +662,8 @@ export class BitgetConn implements Conn {
     const get = (path: string, q: Record<string, string>) => this.rest('GET', path, q).catch(() => ({ error: 'locked', data: null }));
     const spot = !!this.hub.spotBySymbol?.size;
     const none = Promise.resolve({ error: 'not read', data: null });
+    const asked = this.lists.asking();
+    const n = { exits: this.turns.exits.ask(), positions: this.turns.positions.ask(), balance: this.turns.balance.ask() };
     const [orders, exits, fills, positions, assets, settings, spotOrders, spotFills] = await Promise.all([
       get('/api/v3/trade/unfilled-orders', { category: CATEGORY, limit: '100' }),
       get('/api/v3/trade/unfilled-strategy-orders', { category: CATEGORY }),
@@ -679,14 +694,21 @@ export class BitgetConn implements Conn {
       this.sizes(true);
       this.changed();
     }
-    if (!orders.error) this.readOrders(orders.data?.list ?? [], 'perp');
+    if (!orders.error) this.readOrders(orders.data?.list ?? [], asked, 'perp');
     if (spot && (!spotOrders.error || /permission/i.test(spotOrders.error))) this.spotKnown = true;
-    if (!spotOrders.error) this.readOrders((spotOrders.data?.list ?? []).map((o: any) => ({ ...o, category: 'spot' })), 'spot');
-    if (!exits.error) this.readExits(Array.isArray(exits.data) ? exits.data : (exits.data?.list ?? []), true);
+    if (!spotOrders.error) this.readOrders((spotOrders.data?.list ?? []).map((o: any) => ({ ...o, category: 'spot' })), asked, 'spot');
+    if (!exits.error && this.turns.exits.takes(n.exits)) this.readExits(Array.isArray(exits.data) ? exits.data : (exits.data?.list ?? []), true);
     if (!fills.error) this.readFills(fills.data?.list ?? []);
     if (!spotFills.error) this.readFills((spotFills.data?.list ?? []).map((f: any) => ({ ...f, category: 'spot' })));
-    if (positions && !positions.error) this.readPositions(((positions.data?.list ?? []) as any[]).map(restPosition), true);
-    this.readAssets(assets);
+    if (positions && !positions.error && this.turns.positions.takes(n.positions)) this.readPositions(((positions.data?.list ?? []) as any[]).map(restPosition), true);
+    this.readAssets(assets, n.balance);
+    // A part left unread stays so until something is said of it: read again, unless it is being read every 3 s.
+    if (![orders, exits, fills, settings, spotOrders, spotFills].some((r) => r?.error && notNow(r.error))) this.unread = 0;
+    else if (!this.again && !this.poller && !this.stopped)
+      this.again = setTimeout(() => {
+        this.again = 0;
+        void this.snapshot(false, !!settings?.error);
+      }, [1000, 3000, 10_000][Math.min(this.unread++, 2)]) as unknown as number;
   }
 
   /** The socket will not log in: the account read over REST every 3 s until it does. */
@@ -725,7 +747,7 @@ export class BitgetConn implements Conn {
     const topic = m.arg?.topic;
     if (!topic || !Array.isArray(m.data)) return;
     if (topic === 'account') this.readAccount(m.data[0], m.action === 'snapshot');
-    else if (topic === 'position') this.readPositions(m.data, m.action === 'snapshot');
+    else if (topic === 'position') this.turns.positions.told(), this.readPositions(m.data, m.action === 'snapshot');
     else if (topic === 'order') this.readOrders(m.data);
     else if (topic === 'fill') this.readFills(m.data);
     else if (topic === 'strategy-order') this.readExits(m.data);
@@ -821,22 +843,18 @@ export class BitgetConn implements Conn {
     };
   }
 
-  /** `whole`: every open order of that kind, so any other of it is gone. */
-  private readOrders(list: any[], whole: 'spot' | 'perp' | null = null) {
-    if (whole) for (const [id, o] of this.open) if (isSpot(o.coin) === (whole === 'spot')) this.open.delete(id);
+  /** Orders pushed, or (`asked`) answered with; `whole`: every open order of that kind, so any other of it is gone. */
+  private readOrders(list: any[], asked?: Asked, whole: 'spot' | 'perp' | null = null) {
+    if (asked && whole && !this.lists.listed(list.map((o) => String(o.orderId)), asked, (o) => isSpot(o.coin) === (whole === 'spot'))) return;
     for (const o of list) {
       const r = this.readOrder(o);
       if (!r) continue;
       const id = String(o.orderId);
-      if (o.orderStatus === 'new' || o.orderStatus === 'live' || o.orderStatus === 'partially_filled') {
-        const { status: _s, statusTime: _t, ...open } = r;
-        this.open.set(id, open);
-        continue;
-      }
-      this.open.delete(id);
-      this.closed = [r, ...this.closed.filter((c) => c.oid !== r.oid)].slice(0, 100);
+      const open = LIVE.test(o.orderStatus);
+      this.kids.told(r.cloid, id, open ? undefined : { filled: r.origSize - r.size, avg: num(o.avgPrice) });
+      if (!this.lists.take(id, r, open, asked) || open || asked) continue;
       // Bitget undoing an order it took is said aloud, but not an algo's (a chase re-places its own).
-      if (o.orderStatus === 'cancelled' && o.cancelReason && o.cancelReason !== 'normal_cancel' && !this.kids.has(r.cloid ?? ''))
+      if (o.orderStatus === 'cancelled' && o.cancelReason && o.cancelReason !== 'normal_cancel' && !this.kids.has(r.cloid))
         this.hub.env.activity(this.ref.id, `${r.buy ? 'Buy' : 'Sell'} ${r.origSize} ${r.coin}${r.price ? ` @ ${r.price}` : ''}`)('refused', `Bitget cancelled it: ${String(o.cancelReason).replace(/_/g, ' ')}`, true);
     }
     this.listOrders();
@@ -980,8 +998,8 @@ export class BitgetConn implements Conn {
 
   // ---- requests over the private socket ----
 
-  /** One request: its answer, or Bitget's refusal in words. A request is never sent twice. */
-  private async request(topic: string, args: object[], partner: boolean, coin = ''): Promise<{ error: string | null; data: any }> {
+  /** One request: its answer, or Bitget's refusal in words, and with several orders each one's own. A request is never sent twice. */
+  private async request(topic: string, args: object[], partner: boolean, coin = ''): Promise<{ error: string | null; data: any; each?: (string | null)[] }> {
     if (this.ref.mode !== 'trade') return { error: 'Watching only: this account has no API key', data: null };
     // The key is read for each, though a socket logged in needs it no more: locked keys trade nothing, and one used stays open.
     try {
@@ -1002,15 +1020,15 @@ export class BitgetConn implements Conn {
     const m = await reply;
     if (m.event === 'error' || String(m.code) !== '0') return { error: refusal(m.code, m.msg), data: m.args };
     // A batch answers per order: the first refusal is the batch's.
-    const bad = (m.args as any[] | undefined)?.find((a) => a.code !== undefined && String(a.code) !== '0' && String(a.code) !== '00000');
-    return { error: bad ? refusal(bad.code, bad.msg) : null, data: m.args };
+    const each = ((m.args as any[] | undefined) ?? []).map((a) => (a.code !== undefined && String(a.code) !== '0' && String(a.code) !== '00000' ? refusal(a.code, a.msg) : null));
+    return { error: each.find((no) => no !== null) ?? null, data: m.args, each };
   }
 
   /** A socket's request over REST, one order at a time (Bitget's REST batches are not documented): the first refusal is the lot's. */
-  private async overRest(topic: string, args: Record<string, string>[], coin: string): Promise<{ error: string | null; data: any }> {
+  private async overRest(topic: string, args: Record<string, string>[], coin: string): Promise<{ error: string | null; data: any; each?: (string | null)[] }> {
     const path = REST_OF[topic];
     if (!path) return { error: `No REST route for ${topic}`, data: null };
-    let first: string | null = null;
+    const each: (string | null)[] = [];
     const data: unknown[] = [];
     for (const a of args) {
       let r: { error: string | null; data: any };
@@ -1019,10 +1037,10 @@ export class BitgetConn implements Conn {
       } catch (e) {
         r = { error: e instanceof Error ? e.message : String(e), data: null };
       }
-      first ??= r.error;
+      each.push(r.error);
       data.push(r.data);
     }
-    return { error: first, data };
+    return { error: each.find((no) => no !== null) ?? null, data, each };
   }
 
   /** A request noted in the activity: sent, then how it went. */
@@ -1032,6 +1050,7 @@ export class BitgetConn implements Conn {
     note('sent', '');
     const r = await this.request(topic, args, partner, coin);
     note(r.error ? 'refused' : 'ok', r.error ?? 'accepted');
+    if (topic.includes('place')) (args as { clientOid: string }[]).forEach((o, i) => this.kids.answered(o.clientOid, r.each ? r.each[i] : r.error));
     return r.error;
   }
 
@@ -1122,7 +1141,8 @@ export class BitgetConn implements Conn {
       const no = await this.cancelIds(ids.map((orderId) => ({ orderId })), ids.length === 1 ? `Cancel ${orders[0]!.coin} order` : `Cancel ${ids.length} orders`);
       first ??= no;
     }
-    if (exits.length) void this.snapshot(false);
+    // One that is over and still shown: its end was told while the line was down.
+    if (exits.length || (first && ENDED.test(first))) void this.snapshot(false);
     return first;
   }
 
@@ -1275,7 +1295,7 @@ export class BitgetConn implements Conn {
   }
 
   async history(): Promise<PastOrder[]> {
-    const past = new Map<number, PastOrder>(this.closed.map((o) => [o.oid, o]));
+    const past = new Map<number, PastOrder>(this.lists.closed.map((o) => [o.oid, o]));
     const read = (category: string) => this.rest('GET', '/api/v3/trade/history-orders', { category, limit: '100' }).catch(() => null);
     const [perp, spot] = await Promise.all([read(CATEGORY), this.hub.spotBySymbol?.size ? read('SPOT') : null]);
     for (const o of [...(perp?.data?.list ?? []), ...(spot?.data?.list ?? []).map((x: any) => ({ ...x, category: 'spot' }))] as any[]) {
@@ -1311,9 +1331,6 @@ export class BitgetConn implements Conn {
 
   // ---- an algo's own orders, by client order id ----
 
-  /** The client ids of algos' orders. */
-  private kids = new Set<string>();
-
   tick(coin: string): number {
     return this.hub.byCoin.get(coin)?.tick ?? 0;
   }
@@ -1342,31 +1359,52 @@ export class BitgetConn implements Conn {
     }
     const orders = children.map((c) => this.childOrder(c));
     // A batch takes no reduce-only (nor, so, a hedge-mode close): those go one by one.
-    if (orders.length === 1 || orders.some((o) => o.reduceOnly || (!spot && this.hedge && o.posSide !== (o.side === 'buy' ? 'long' : 'short')))) {
-      let first: string | null = null;
-      for (const o of orders) first ??= await this.run(what ?? '', 'place-order', [o], true, what === null, coin);
-      return first;
-    }
+    const apart = orders.length === 1 || orders.some((o) => o.reduceOnly || (!spot && this.hedge && o.posSide !== (o.side === 'buy' ? 'long' : 'short')));
+    const at = apart ? 1 : 20;
     let first: string | null = null;
-    for (let i = 0; i < orders.length; i += 20) first ??= await this.run(what ?? '', 'batch-place', orders.slice(i, i + 20), true, what === null, coin);
+    for (let i = 0; i < orders.length; i += at) {
+      const some = orders.slice(i, i + at);
+      // Once one is refused, or not answered, those after it are not sent.
+      if (first !== null) for (const o of some) this.kids.answered(o.clientOid!, 'not sent');
+      else first = await this.run(what ?? '', apart ? 'place-order' : 'batch-place', some, true, what === null, coin);
+    }
     return first;
   }
 
   async childMove(c: Child, what: string | null): Promise<string | null> {
     const m = this.hub.byCoin.get(c.coin);
     if (!m) return 'Not traded on Bitget';
-    // On spot the price alone, as a drag moves it: the order keeps its size, what has filled with it.
-    const qty = isSpot(c.coin) ? {} : { qty: this.qty(m, c.size) };
-    return this.run(what ?? '', 'modify-order', [{ clientOid: c.id, symbol: m.symbol, price: this.px(m, c.price), ...qty, autoCancel: 'no' }], false, what === null, c.coin);
+    // The price alone, as a drag moves it: the order keeps its size, what has filled with it. `c.size` is what is left, and Bitget
+    // counts a size as the order's whole one: sent, it cut an order that had filled in part.
+    const no = await this.run(what ?? '', 'modify-order', [{ clientOid: c.id, symbol: m.symbol, price: this.px(m, c.price), autoCancel: 'no' }], false, what === null, c.coin);
+    if (no && ENDED.test(no)) void this.childLook(c);
+    return no;
   }
 
   async childCancel(children: Child[], what: string | null): Promise<string | null> {
     if (!children.length) return null;
-    return this.cancelIds(children.map((c) => ({ clientOid: c.id })), what ?? '', what === null, children[0]!.coin);
+    const no = await this.cancelIds(children.map((c) => ({ clientOid: c.id })), what ?? '', what === null, children[0]!.coin);
+    // One it says is over, and still shown open: its end was told while the line was down.
+    if (no && ENDED.test(no)) for (const c of children) if (this.childState(c).open) void this.childLook(c);
+    return no;
   }
 
-  childState(c: Child): { open: boolean; remaining: number; filled: number; avg: number; known: boolean } {
-    return childOf(c.id, this.state.orders, this.state.fills, this.closed);
+  childState(c: Child): ChildNow {
+    return this.kids.now(c.id, this.state.orders, this.state.fills, this.lists.closed);
+  }
+
+  async childLook(c: Child): Promise<Look> {
+    const asked = this.lists.asking();
+    // It may throw: the keys are locked.
+    const r = await this.rest('GET', '/api/v3/trade/order-info', { clientOid: c.id }).catch(() => ({ error: 'locked', data: null as any }));
+    const said = r.error ? noneOr(r.error) : null;
+    if (said === 'none') return this.lists.none(c.id, asked), this.listOrders(), 'absent';
+    if (said) return said;
+    // Only what names the order and says how it stands is an answer: its pages do not say how it tells of one it never had.
+    const open = LIVE.test(r.data?.orderStatus);
+    if (String(r.data?.clientOid) !== c.id || !(open || OVER.test(r.data.orderStatus))) return 'refused';
+    this.readOrders([r.data], asked);
+    return open ? 'open' : 'over';
   }
 }
 

@@ -1,5 +1,5 @@
 /**
- * The algorithms on the five exchanges of `cex.ts`, under a price that moves
+ * The algorithms on the five exchanges of `cex.ts`, on Bitget and on Gate, under a price that moves
  * and a line that fails: whatever is lost on the way, one never fills more
  * than it was asked for, leaves no order behind, and says what it filled.
  *
@@ -7,9 +7,8 @@
  */
 import { Runner } from '../algos.ts';
 import { DEFAULT_GUARDS, type AlgoSpec, type AlgoState } from '../protocol.ts';
-import { NAMES, type Name } from './cex.harness.ts';
-import { DIALECTS } from './cex.dialects.ts';
-import { CALM, open, OWN, ROUGH } from './cex.trip.ts';
+import { NAMES } from './cex.harness.ts';
+import { CALM, open, OWN, ROUGH, type Any } from './cex.trip.ts';
 import { q8, r1, rng, type Nature } from './cex.world.ts';
 
 const test = (name: string, fn: () => Promise<void> | void) => Deno.test({ name, fn, sanitizeOps: false, sanitizeResources: false });
@@ -18,7 +17,7 @@ const RUNS = Number(arg('runs') ?? 3);
 const FROM = Number(arg('from') ?? 1);
 const EACH = Number(arg('each') ?? 4);
 
-async function run(name: Name, seed: number, nature: Nature): Promise<string[]> {
+async function run(name: Any, seed: number, nature: Nature): Promise<string[]> {
   const t = await open(name, seed, nature);
   const { c, hub, x, net, clock, problems, notes, price } = t;
   const random = rng(seed ^ 0xa190);
@@ -27,7 +26,7 @@ async function run(name: Name, seed: number, nature: Nature): Promise<string[]> 
   const chance = Math.random;
   Math.random = rng(seed ^ 0xbeef);
   let algos: AlgoState[] = [];
-  const runner = new Runner({ conn: () => c, books: () => hub.books, market: (_: string, coin: string) => hub.byCoin.get(coin), want: () => {}, candles: async () => [] }, (m) => m.t === 'algos' && (algos = m.algos));
+  const runner = new Runner({ conn: () => c, books: () => hub.books, market: (_: string, coin: string) => hub.markets.get(coin) ?? hub.byCoin.get(coin), want: () => {}, candles: async () => [] }, (m) => m.t === 'algos' && (algos = m.algos));
   try {
     for (let n = 0; n < EACH; n++) {
       const spot = random() < 0.3 && name !== 'bitunix';
@@ -94,8 +93,8 @@ const KINDS: [string, Partial<Nature>][] = [
   ['a good line', {}],
   ['a bad line', ROUGH],
 ];
-for (const name of NAMES) {
-  if (!(name in DIALECTS) || (arg('only') && arg('only') !== name)) continue;
+for (const name of [...NAMES, 'bitget', 'gate'] as Any[]) {
+  if (arg('only') && arg('only') !== name) continue;
   for (const [what, nature] of KINDS) {
     if (arg('kind') && !what.includes(arg('kind')!)) continue;
     test(`${name} algos, ${what}: no more than asked, nothing left behind, and it says what it filled`, async () => {

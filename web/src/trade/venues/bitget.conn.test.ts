@@ -88,7 +88,7 @@ test('a live order is open with what is left of it; filled, it leaves the open l
   assertEquals([open!.coin, open!.buy, open!.price, open!.size, open!.origSize, open!.kind, open!.tif, open!.reduceOnly, open!.cloid], ['BTC', true, 44_000, 0.006, 0.01, 'Limit', 'Alo', false, 'td1']);
   c.onMessage(push('order', [{ ...o, cumExecQty: '0.0100', orderStatus: 'filled' }]));
   assertEquals(state().orders, []);
-  assertEquals(c.closed[0].status, 'filled');
+  assertEquals(c.lists.closed[0].status, 'filled');
 });
 
 test("Bitget's 19-digit order ids keep their own small ids, the same each time", () => {
@@ -275,7 +275,7 @@ test("an algo's orders: several at once as one batch, reduce-only ones one by on
   await c.childMove(kid('a', 44_050), null);
   await c.childCancel([kid('a', 0), kid('b', 0)], null);
   assertEquals(sent.slice(3).map((m) => [m.topic, m.args]), [
-    ['modify-order', [{ clientOid: 'a', symbol: 'BTCUSDT', price: '44050.0', qty: '0.0020', autoCancel: 'no' }]],
+    ['modify-order', [{ clientOid: 'a', symbol: 'BTCUSDT', price: '44050.0', autoCancel: 'no' }]],
     ['batch-cancel', [{ clientOid: 'a' }, { clientOid: 'b' }]],
   ]);
 });
@@ -292,6 +292,46 @@ test("an algo's order reads back from what Bitget pushes: open, then filled at i
   ]));
   const s = c.childState(kid);
   assertEquals([s.open, s.filled, s.known, Math.round(s.avg * 100) / 100], [false, 0.01, true, 43_994]);
+});
+
+/** An algo's order as Bitget answers when asked for it by tradoor's id. */
+const INFO = { symbol: 'BTCUSDT', category: 'USDT-FUTURES', orderId: '9', clientOid: 'td-kid', side: 'buy', orderType: 'limit', price: '44000', qty: '0.01', timeInForce: 'gtc' };
+
+test('an algo asks what became of an order nothing was heard of: over, with what it filled, and an older list does not open it again', async () => {
+  const { c } = conn();
+  const kid = { id: 'td-kid', coin: 'BTC', buy: true, size: 0.01, price: 44_000, tif: 'Gtc' as const, reduceOnly: false };
+  await c.childPlace([kid], null);
+  assertEquals([c.childState(kid).open, c.childState(kid).sure], [false, false]);
+  const asked: any[] = [];
+  const before = c.lists.asking();
+  c.rest = async (...a: any[]) => (asked.push(a), { error: null, data: { ...INFO, cumExecQty: '0.01', avgPrice: '43995', orderStatus: 'filled' } });
+  assertEquals(await c.childLook(kid), 'over');
+  assertEquals(asked, [['GET', '/api/v3/trade/order-info', { clientOid: 'td-kid' }]]);
+  assertEquals(c.childState(kid), { open: false, remaining: 0, filled: 0.01, avg: 43_995, known: true, sure: true });
+  c.readOrders([{ ...INFO, cumExecQty: '0', orderStatus: 'live' }], before, 'perp');
+  assertEquals([c.childState(kid).open, c.childState(kid).filled], [false, 0.01]);
+});
+
+test('an algo is told an order never got there only when Bitget says so: an answer that names no order, or none at all, is no answer', async () => {
+  const { c } = conn();
+  const kid = { id: 'td-kid', coin: 'BTC', buy: true, size: 0.01, price: 44_000, tif: 'Gtc' as const, reduceOnly: false };
+  await c.childPlace([kid], null);
+  const says = async (r: any) => ((c.rest = async () => r), await c.childLook(kid));
+  assertEquals(await says({ error: 'Bitget has no such order', data: null }), 'absent');
+  assertEquals(await says({ error: 'The data of the order cannot be found, please confirm the order number (40109)', data: null }), 'absent');
+  assertEquals(await says({ error: null, data: null }), 'refused');
+  assertEquals(await says({ error: null, data: { list: [] } }), 'refused');
+  assertEquals(await says({ error: "tradoor's server did not answer in 15 s", data: null }), 'unanswered');
+  assertEquals(await says({ error: 'Too Many Requests (429)', data: null }), 'unanswered');
+  assertEquals(await says({ error: 'The API key lacks a permission this needs', data: null }), 'refused');
+});
+
+test("an algo's orders refused, or not sent after one that was, are known not to be there", async () => {
+  const { c } = conn((m) => ({ event: 'error', id: m.id, code: '25232', msg: 'no' }));
+  const kid = (id: string) => ({ id, coin: 'BTC', buy: true, size: 0.002, price: 44_000, tif: 'Gtc' as const, reduceOnly: true });
+  const list = [kid('a'), kid('b')];
+  assertEquals(await c.childPlace(list, null), 'Reduce only, and there is no position for it to reduce');
+  assertEquals(list.map((k) => [c.childState(k).open, c.childState(k).sure]), [[false, true], [false, true]]);
 });
 
 test("every order tradoor places on Bitget carries its partner code: an entry of each kind and an algo's, alone or in a batch", async () => {

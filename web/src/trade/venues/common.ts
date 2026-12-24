@@ -71,7 +71,7 @@ export interface Conn {
    * The exchange asked what became of an algo's order, for `childState` to know: `absent`, it has none by that name;
    * `refused`, it would not say; `unanswered`, no word came.
    */
-  childLook?(child: Child): Promise<'open' | 'over' | 'absent' | 'refused' | 'unanswered'>;
+  childLook?(child: Child): Promise<Look>;
   /** A new id for a child order of that coin. */
   childId(coin: string): string;
 }
@@ -111,6 +111,8 @@ export class Follows {
   }
 }
 
+export type Look = 'open' | 'over' | 'absent' | 'refused' | 'unanswered';
+
 /** An order an algo places and looks after. */
 export interface Child {
   id: string;
@@ -145,6 +147,14 @@ export const unanswered = (no: string): boolean =>
   // "No answer … in 10 s" and "The connection closed", a gateway's 5xx ("Hyperliquid answered 502"), the browser's own
   // failed fetch (Chrome "Failed to fetch", Safari "Load failed" and "The network connection was lost", Firefox "NetworkError").
   /check the order before|could not be reached|did not answer|no answer|connection closed|answered 5\d\d|timed? ?out|failed to fetch|load failed|networkerror|network connection/i.test(no);
+
+/** Not an answer either way: worth asking again a little later. */
+export const notNow = (no: string): boolean => unanswered(no) || /locked|fewer requests|was not sent|nothing was sent|wait a (moment|minute|few seconds)|try again|too[ _]many[ _]requests|too frequent|rate limit/i.test(no);
+/** An exchange has no order by the name it was asked for, in tradoor's words or its own (BingX's spot says so in words alone, under a code for much else). */
+export const NO_SUCH = /no such order|order[^.]*(not exist|not found|cannot be found)/i;
+
+/** A move or a cancel refused as there is nothing to do it to: the order is over, or was never there. */
+export const ENDED = /no such order|too late|order.*(not exist|not found|cannot be found|finished|closed|cancell?ed|filled)/i;
 
 /** An exchange's fault of its own, after which it does not say whether the order was taken. */
 export const ownFault = (exchange: string): string => `${exchange} had a fault of its own and may have taken it all the same: check the order before sending it again`;

@@ -474,6 +474,15 @@ class Twap extends Algo {
     this.chase = null;
   }
 
+  /** With what the slice being chased has filled so far: one given up on may never be let go. */
+  protected override account() {
+    super.account();
+    const { filled, avg } = this.chase?.state ?? { filled: 0, avg: 0 };
+    if (!(filled > 0)) return this.state.filled;
+    this.state.avg = (this.state.filled * this.state.avg + filled * avg) / (this.state.filled + filled);
+    return (this.state.filled += filled);
+  }
+
   override lost(): boolean {
     return super.lost() || !!this.chase?.lost();
   }
@@ -481,6 +490,8 @@ class Twap extends Algo {
     return super.settling || (!this.live && !!this.chase);
   }
   override async settle() {
+    // Given up on while a slice was chased: that ends as well, and what it filled counts.
+    if (this.chase?.live) await this.chase.stop();
     if (this.chase) await this.chase.settle(), this.absorb();
     await super.settle();
   }
@@ -494,7 +505,7 @@ class Twap extends Algo {
       if (this.chase.live) await this.chase.step();
       else await this.chase.settle();
       this.absorb();
-      if (this.chase) return;
+      if (this.chase) return void this.account();
     }
     this.account();
     // A slice not yet answered for: what it fills is not counted yet, so the next would buy it again.

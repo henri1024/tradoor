@@ -10,7 +10,7 @@ const s = String;
 type Row = Record<string, any>;
 
 /** What they have in common: the account's news told on one line, two of the same moment in either order. */
-abstract class Words {
+export abstract class Words {
   constructor(
     protected x: Exchange,
     protected net: Net,

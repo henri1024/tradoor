@@ -13,7 +13,7 @@
 import { baseOf, isSpot, spotPair, SPOT_QUOTE, VENUE_INFO, type AccountRef, type Fill, type FundingPay, type Guards, type Holding, type Link, type MarketInfo, type Network, type OpenOrder, type OrderRequest, type PastOrder, type Position, type Tif, type Venue } from '../protocol';
 import { positionFills } from '../position-fills';
 import { midOf, reprice } from '../reprice';
-import { childOf, emptyState, Follows, guard, isPartial, marketBound, num, partialSize, SPOT_REDUCE, SPOT_UNREAD, spotRefusal, throttle, tpslOf, unanswered, type Candle, type Child, type ChildNow, type Conn, type Env, type Hub } from './common';
+import { childOf, emptyState, Follows, guard, isPartial, marketBound, NO_SUCH, notNow, num, partialSize, SPOT_REDUCE, SPOT_UNREAD, spotRefusal, throttle, tpslOf, unanswered, type Candle, type Child, type ChildNow, type Conn, type Env, type Hub, type Look } from './common';
 import { Reach, words, type Feed } from './reach';
 
 export interface Market extends MarketInfo {
@@ -326,8 +326,6 @@ export type Leg = { id: string; order: OpenOrder };
 const WATCHING = 'Watching only: this account has no API key';
 /** An exchange's word for an order that is not there: done already, as far as a cancel goes. */
 const GONE = /no such order/i;
-/** Asked for one order: there is none by that name. BingX's spot says so in words alone, under a code for much else. */
-const MISSING = /no such order|order[^.]*(not exist|not found)/i;
 /** Requests at once where an exchange takes them one by one. */
 const AT_ONCE = 10;
 
@@ -655,6 +653,8 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
   }
 
   private heldAt = 0;
+  /** The latest number given out when the last whole list landed. */
+  private heldSeen = 0;
   /**
    * Positions told of: those that changed (gone at a size of 0), or (`whole`) every one there is, as listed. One
    * pushed since the list was asked for stays as it was pushed: one just closed would come back for a moment.
@@ -662,7 +662,11 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
   protected hold(list: [key: string, p: Held][], whole?: { asked: number }) {
     // Two lists on their way at once may come in the other order.
     if (whole && whole.asked < this.heldAt) return;
-    if (whole) this.heldAt = whole.asked;
+    // Both on their way at once, the one asked for later may have been made first: where they differ, one more says.
+    const overtook = !!whole && whole.asked <= this.heldSeen;
+    const sizes = () => [...this.positions].map(([key, p]) => `${key} ${p.size}`).sort().join();
+    const was = overtook ? sizes() : '';
+    if (whole) (this.heldAt = whole.asked), (this.heldSeen = this.pushes);
     const newer = (key: string) => !!whole && this.newer(key, whole.asked);
     if (whole) {
       const there = new Set(list.map(([key]) => key));
@@ -684,6 +688,7 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
       const prev = this.state.assetData[p.coin];
       this.state.assetData[p.coin] = { leverage: p.leverage || (prev?.leverage ?? 0), cross: p.cross, maxBuy: prev?.maxBuy ?? 0, maxSell: prev?.maxSell ?? 0 };
     }
+    if (overtook && sizes() !== was) this.refresh();
     this.listPositions();
     this.sizes();
     this.listOrders();
@@ -1214,7 +1219,7 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
   /** An order by the client id it has there: `null`, there is none; a string, the refusal. */
   protected abstract lookUp(m: Market, cid: string): Promise<Seen | null | string>;
 
-  async childLook(c: Child): Promise<'open' | 'over' | 'absent' | 'refused' | 'unanswered'> {
+  async childLook(c: Child): Promise<Look> {
     const m = this.hub.byCoin.get(c.coin);
     if (!m) return 'absent';
     // Between two names, or two sizes: what it says now is not what it will be.
@@ -1222,11 +1227,11 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     const asked = this.asking();
     const was = this.aka.get(c.id);
     const names = was?.names ?? [c.id];
-    const said = (await Promise.all(names.map((cid) => this.lookUp(m, cid)))).map((x) => (typeof x === 'string' && MISSING.test(x) ? null : x));
+    const said = (await Promise.all(names.map((cid) => this.lookUp(m, cid)))).map((x) => (typeof x === 'string' && NO_SUCH.test(x) ? null : x));
     // Moved on the way: the one asked about is not the one there now.
     if (this.shifting.has(c.id) || this.aka.get(c.id) !== was) return 'unanswered';
     const no = said.find((x) => typeof x === 'string');
-    if (typeof no === 'string') return unanswered(no) || /locked|fewer requests|was not sent|wait a (moment|minute|few seconds)|try again/.test(no) ? 'unanswered' : 'refused';
+    if (typeof no === 'string') return notNow(no) ? 'unanswered' : 'refused';
     const rows = said.filter((x): x is Seen => !!x && typeof x !== 'string');
     if (!rows.length) return 'absent';
     // As a list is taken in, and no more of one than of the other: its own stream may have said more since.

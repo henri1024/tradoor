@@ -14,7 +14,8 @@
  */
 import { PARTNER } from '../partner';
 import { baseOf, spotPair, type Books, type Fill, type Holding, type MarketInfo, type Network, type OpenOrder, type OrderRequest, type PastOrder } from '../protocol';
-import { guard, marketBound, num, SPOT_REDUCE, spotRefusal, throttle, TF_MS, type Candle, type Child } from './common';
+import { ENDED, guard, marketBound, notNow, num, SPOT_REDUCE, spotRefusal, throttle, TF_MS, type Candle, type Child, type ChildNow, type Look } from './common';
+import { Kids, noneOr, OrderLists, Turns, type Asked } from './lists';
 import { hmac512hex } from './rest';
 
 const WS: Record<Network, string> = { mainnet: 'wss://api.gateio.ws/ws/v4/', testnet: 'wss://ws-testnet.gate.com/v4/ws/spot' };
@@ -215,8 +216,9 @@ export interface SpotEnv {
 
 /** The account's half. Its order ids are kept with an `s` before them, apart from the perpetuals'. */
 export class GateSpot {
-  open = new Map<string, OpenOrder>();
-  closed: PastOrder[] = [];
+  /** As `gate.ts`: a list made before a push came may land after it, and must not undo it. */
+  private lists = new OrderLists();
+  open = this.lists.open;
   owned = new Map<string, { amount: number; available: number }>();
   /** What the account owns, read at least once. */
   known = false;
@@ -231,16 +233,15 @@ export class GateSpot {
   private up = false;
   private waiting = new Map<string, (m: any) => void>();
   private atMarket = new Set<string>();
-  /** The texts of algos' orders. */
-  private kids = new Set<string>();
+  private balances = new Turns();
+  /** Algos' orders, by their text. */
+  private kids = new Kids();
   /** When the latest orders and moves went, or are to go. */
   private slots: number[] = [];
   private halts = 0;
-  /** As `gate.ts`: a list made before a push came may land after it, and must not undo it. Each push is numbered. */
-  private pushes = 0;
-  private pushed = new Map<string, number>();
-  /** The latest list of open orders asked for: an older one landing later is dropped. */
-  private reads = 0;
+  /** It is to be read again, as a part of it was not answered; how often that was so in a row. */
+  private again = 0;
+  private unread = 0;
   /** The balances read again, once, a moment after something moved them. */
   private balanceSoon = throttle(500, () => void this.readBalances());
   /** Everything read again: with no socket, nothing else says how an order went. */
@@ -258,6 +259,8 @@ export class GateSpot {
     this.stopped = true;
     this.up = false;
     clearTimeout(this.timer);
+    clearTimeout(this.again);
+    this.again = 0;
     clearInterval(this.ping);
     const ws = this.ws;
     this.ws = null;
@@ -317,18 +320,32 @@ export class GateSpot {
 
   /** What it owns, its open orders and latest fills, over REST; Gate's refusal, if it gave one. */
   async snapshot(): Promise<string | null> {
+    const no = await this.read();
+    // A part left unread stays so until something is said of it: read again.
+    if (!no || !notNow(no)) this.unread = 0;
+    else if (!this.again && !this.stopped)
+      this.again = setTimeout(() => {
+        this.again = 0;
+        void this.snapshot();
+      }, [1000, 3000, 10_000][Math.min(this.unread++, 2)]) as unknown as number;
+    return no;
+  }
+
+  private async read(): Promise<string | null> {
     const no = await this.readBalances();
     if (no) return no;
-    const [asked, n] = [this.pushes, ++this.reads];
+    const asked = this.lists.asking();
     const [orders, fills] = await Promise.all([this.env.rest('GET', '/spot/open_orders', { limit: 100 }), this.env.rest('GET', '/spot/my_trades', { limit: 100 })]);
-    if (!orders.error && n === this.reads) this.readOrders(((orders.data ?? []) as any[]).flatMap((p) => p.orders ?? []), asked);
+    if (!orders.error) this.readOrders(((orders.data ?? []) as any[]).flatMap((p) => p.orders ?? []), asked, true);
     if (!fills.error) this.readFills(fills.data ?? []);
-    return null;
+    return orders.error ?? fills.error;
   }
 
   private async readBalances(): Promise<string | null> {
+    const n = this.balances.ask();
     const r = await this.env.rest('GET', '/spot/accounts');
     if (r.error) return r.error;
+    if (!this.balances.takes(n) && this.known) return null;
     this.owned.clear();
     for (const b of (r.data ?? []) as any[]) this.own(b.currency, num(b.available) + num(b.locked), num(b.available));
     this.known = true;
@@ -364,6 +381,7 @@ export class GateSpot {
     if (m.channel === 'spot.orders') this.readOrders(m.result);
     else if (m.channel === 'spot.usertrades') (this.readFills(m.result), this.balanceSoon());
     else if (m.channel === 'spot.balances') {
+      this.balances.told();
       for (const b of m.result) this.own(b.currency, num(b.available) + num(b.freeze), num(b.available));
       this.env.changed();
     }
@@ -395,30 +413,18 @@ export class GateSpot {
     };
   }
 
-  /** Orders pushed (`event`), or (`asked`: the pushes seen when it was asked for) the open ones listed (`status`). */
-  private readOrders(list: any[], asked?: number) {
-    const listed = asked !== undefined;
-    if (listed) for (const id of this.open.keys()) if (!((this.pushed.get(id) ?? 0) > asked)) this.open.delete(id);
+  /** Orders pushed (`event`), or (`asked`) answered with (`status`); `whole`: every open one, so any other is gone. */
+  private readOrders(list: any[], asked?: Asked, whole = false) {
+    if (asked && whole && !this.lists.listed(list.map((o) => `s${o.id}`), asked)) return;
     for (const o of list) {
       const r = this.readOrder(o);
       if (!r) continue;
       const id = `s${o.id}`;
-      if (listed) {
-        // Pushed since it was asked for: the push is the newer word.
-        if ((this.pushed.get(id) ?? 0) > asked) continue;
-      } else {
-        this.pushed.set(id, ++this.pushes);
-        if (this.pushed.size > 500) this.pushed.delete(this.pushed.keys().next().value!);
-      }
-      if (listed ? o.status === 'open' : o.event !== 'finish') {
-        const { status: _s, statusTime: _t, ...open } = r;
-        this.open.set(id, open);
-        continue;
-      }
-      this.open.delete(id);
-      this.closed = [r, ...this.closed.filter((c) => c.oid !== r.oid)].slice(0, 100);
+      const open = asked ? o.status === 'open' : o.event !== 'finish';
+      this.kids.told(r.cloid, id, open ? undefined : { filled: r.origSize - r.size, avg: num(o.avg_deal_price) });
+      if (!this.lists.take(id, r, open, asked) || open || asked) continue;
       const why = WHY[String(o.finish_as)];
-      if (!listed && why && num(o.left) > 0 && !this.kids.has(r.cloid ?? '')) this.env.note(`${r.buy ? 'Buy' : 'Sell'} ${r.origSize} ${r.coin}${r.price ? ` @ ${r.price}` : ''}`)('refused', `Gate cancelled it: ${why}`, true);
+      if (why && num(o.left) > 0 && !this.kids.has(r.cloid)) this.env.note(`${r.buy ? 'Buy' : 'Sell'} ${r.origSize} ${r.coin}${r.price ? ` @ ${r.price}` : ''}`)('refused', `Gate cancelled it: ${why}`, true);
     }
     this.env.changed();
   }
@@ -544,28 +550,44 @@ export class GateSpot {
         return this.request('spot.order_place', { text: c.id, currency_pair: m.pair, type: 'limit', side: c.buy ? 'buy' : 'sell', amount: this.qty(m, c.size), price: this.px(m, c.price), time_in_force: TIF_IN[c.tif] ?? 'gtc' }, what ?? '', what === null);
       }),
     );
+    children.forEach((c, i) => this.kids.answered(c.id, results[i]));
     return results.find((r) => r !== null) ?? null;
   }
 
   /** Gate's id of an order, or its text: one just placed may not have been pushed yet, and Gate takes either while it is open. */
-  private idByText(text: string): string {
-    for (const [id, o] of this.open) if (o.cloid === text) return id.slice(1);
-    return text;
-  }
+  private idByText = (text: string): string => this.kids.idOf(text).slice(1) || text;
 
   /** The price alone: the order keeps its size, what has filled with it. */
   async childMove(c: Child, what: string | null): Promise<string | null> {
     const m = this.env.hub()?.byCoin.get(c.coin);
-    return m ? this.request('spot.order_amend', { order_id: this.idByText(c.id), currency_pair: m.pair, price: this.px(m, c.price) }, what ?? '', what === null) : 'Not traded on Gate';
+    if (!m) return 'Not traded on Gate';
+    const no = await this.request('spot.order_amend', { order_id: this.idByText(c.id), currency_pair: m.pair, price: this.px(m, c.price) }, what ?? '', what === null);
+    if (no && ENDED.test(no)) void this.childLook(c);
+    return no;
   }
 
   async childCancel(c: Child, what: string | null): Promise<string | null> {
     const pair = this.env.hub()?.byCoin.get(c.coin)?.pair;
-    return pair ? this.request('spot.order_cancel', { order_id: this.idByText(c.id), currency_pair: pair }, what ?? '', what === null) : 'Not traded on Gate';
+    if (!pair) return 'Not traded on Gate';
+    const no = await this.request('spot.order_cancel', { order_id: this.idByText(c.id), currency_pair: pair }, what ?? '', what === null);
+    // Over, and still shown open: its end was told while the line was down.
+    if (no && ENDED.test(no) && this.open.has(this.kids.idOf(c.id))) void this.childLook(c);
+    return no;
+  }
+
+  childState = (c: Child, fills: Fill[]): ChildNow => this.kids.now(c.id, [...this.open.values()], fills, this.lists.closed);
+
+  async childLook(c: Child): Promise<Look> {
+    const currency_pair = this.env.hub()?.byCoin.get(c.coin)?.pair;
+    if (!currency_pair) return 'absent';
+    const asked = this.lists.asking();
+    const said = await became(this.kids, c.id, (id) => this.env.rest('GET', `/spot/orders/${id.replace(/^s/, '')}`, { currency_pair }), () => this.env.rest('GET', '/spot/orders', { status: 'finished', currency_pair, limit: 100 }), (o) => this.readOrders([o], asked));
+    if (said === 'absent') this.lists.none(c.id, asked), this.env.changed();
+    return said;
   }
 
   async history(): Promise<PastOrder[]> {
-    const past = new Map<number, PastOrder>(this.closed.map((o) => [o.oid, o]));
+    const past = new Map<number, PastOrder>(this.lists.closed.map((o) => [o.oid, o]));
     const r = await this.env.rest('GET', '/spot/orders', { status: 'finished', limit: 100 });
     for (const o of (r.error ? [] : (r.data ?? [])) as any[]) {
       const x = this.readOrder(o);
@@ -573,4 +595,27 @@ export class GateSpot {
     }
     return [...past.values()];
   }
+}
+
+/** How long after an order was first not found it may be taken as not there: Gate's lists may be a moment behind. */
+const SURE_MS = 2000;
+
+/**
+ * What became of an algo's order, asked of Gate for its spot and its perpetuals alike. Gate finds an order by its text
+ * only while it is open (on the perpetuals for a minute after too), by its own id for longer: one not found is looked
+ * for among those that are over, and taken as never there once it was not in either twice.
+ */
+export async function became(kids: Kids, text: string, one: (id: string) => Promise<Answer>, over: () => Promise<Answer>, read: (order: any) => void): Promise<Look> {
+  let r = await one(kids.idOf(text) || text);
+  if (r.error && noneOr(r.error) === 'none') {
+    r = await over();
+    if (!r.error && !Array.isArray(r.data)) return 'refused';
+    if (!r.error) r = { error: null, data: r.data.find((o: any) => o.text === text) };
+    if (!r.error && !r.data) return kids.notThere(text, SURE_MS) ? 'absent' : 'unanswered';
+  }
+  if (r.error) return noneOr(r.error) === 'refused' ? 'refused' : 'unanswered';
+  // Only what names the order and says how it stands is an answer.
+  if (r.data?.text !== text || !r.data.status) return 'refused';
+  read(r.data);
+  return r.data.status === 'open' ? 'open' : 'over';
 }

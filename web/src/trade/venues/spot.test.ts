@@ -94,7 +94,7 @@ test("Bitget: open spot orders read whole replace spot's alone", () => {
   const { c, state } = bitget();
   const o = (orderId: string, category: string) => ({ symbol: 'BTCUSDT', orderId, side: 'buy', orderType: 'limit', price: '44000', qty: '0.01', cumExecQty: '0', orderStatus: 'live', category, createdTime: '1700000000000' });
   c.readOrders([o('1', 'spot'), o('2', 'usdt-futures')]);
-  c.readOrders([o('3', 'spot')], 'spot');
+  c.readOrders([o('3', 'spot')], c.lists.asking(), 'spot');
   assertEquals([...c.open.keys()].sort(), ['2', '3']);
   assertEquals(state().orders.length, 2);
 });
@@ -175,7 +175,7 @@ test("Gate: a spot order pushed joins the account's, leaves when finished; a fil
   const [x] = state().orders;
   assertEquals([x!.coin, x!.buy, x!.price, x!.size, x!.origSize, x!.kind, x!.tif, x!.reduceOnly, x!.time], ['BTC/USDT', true, 44_000, 0.006, 0.01, 'Limit', 'Alo', false, 1_700_000_000_123]);
   push('spot.orders', [{ ...o, event: 'finish', left: '0', finish_as: 'filled' }]);
-  assertEquals([state().orders.length, c.spot.closed[0].status], [0, 'filled']);
+  assertEquals([state().orders.length, c.spot.lists.closed[0].status], [0, 'filled']);
   const f = { id: 5736713, order_id: '30784435', currency_pair: 'BTC_USDT', create_time_ms: '1700000001000.1', side: 'buy', amount: '0.01', role: 'taker', price: '44000', fee: '0.00001', fee_currency: 'BTC', text: 't-td1' };
   push('spot.usertrades', [f]);
   push('spot.usertrades', [f]);

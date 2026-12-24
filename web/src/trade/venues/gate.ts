@@ -24,8 +24,9 @@
 import { PARTNER } from '../partner';
 import { baseOf, isSpot, type AccountRef, type Fill, type FundingPay, type Guards, type Link, type MarketInfo, type Network, type OpenOrder, type OrderRequest, type PastOrder, type Position } from '../protocol';
 import { midOf, reprice } from '../reprice';
-import { childOf, emptyState, Follows, guard, isPartial, num, partialSize, SPOT_UNREAD, throttle, TF_MS, tpslOf, type Candle, type Child, type Conn, type Env, type Hub } from './common';
-import { GateSpot, GateSpotHub, spotWords } from './gate-spot';
+import { emptyState, ENDED, Follows, guard, isPartial, notNow, num, partialSize, SPOT_UNREAD, throttle, TF_MS, tpslOf, type Candle, type Child, type ChildNow, type Conn, type Env, type Hub, type Look } from './common';
+import { became, GateSpot, GateSpotHub, spotWords } from './gate-spot';
+import { Kids, OrderLists, Turns, type Asked } from './lists';
 import { carry, hmac512hex, queryOf, sha512hex } from './rest';
 
 export const GATE: Record<Network, { ws: string; rest: string }> = {
@@ -402,19 +403,18 @@ export class GateConn implements Conn {
   /** Gate's ids are 64-bit numbers: each gets a small one of tradoor's. */
   private ids = new Map<string, number>();
   private orderIds = new Map<number, string>();
-  private open = new Map<string, OpenOrder>();
+  /** What a list read over REST must not undo: one Gate made before a push came may land after it. */
+  private lists = new OrderLists();
+  private open = this.lists.open;
   /** Price-triggered orders (TP / SL, stops) as Gate lists them, by id: kept whole to place again when moved. */
   private triggers = new Map<string, any>();
-  private closed: PastOrder[] = [];
-  /**
-   * What a list read over REST must not undo: a list Gate made before a push came may land after it. Each push of
-   * an order is numbered; a list keeps an order pushed since it was asked for, and leaves out one pushed finished.
-   */
-  private pushes = 0;
-  private pushed = new Map<string, number>();
-  /** The latest read of the price-triggered orders asked for: an older one landing later is dropped. */
-  private triggerReads = 0;
-  private kids = new Set<string>();
+  /** The same of what is read whole: an older answer landing later is dropped. */
+  private turns = { triggers: new Turns(), account: new Turns(), positions: new Turns() };
+  /** Algos' orders, by their text. */
+  private kids = new Kids();
+  /** The account to be read again, as a part of it was not answered; how often that was so in a row. */
+  private again = 0;
+  private unread = 0;
   /** Hedge mode (Gate's dual): a coin's long and short held apart, each closed by its side. */
   private dual = false;
   private available = 0;
@@ -519,6 +519,8 @@ export class GateConn implements Conn {
     this.stopped = true;
     this.spot.stop();
     clearTimeout(this.timer);
+    clearTimeout(this.again);
+    this.again = 0;
     clearInterval(this.ping);
     clearInterval(this.poller);
     this.poller = 0;
@@ -597,17 +599,25 @@ export class GateConn implements Conn {
   /** Everything read over REST: the figures and positions, open orders, TP / SL and stops, the latest fills. */
   private async snapshot() {
     if (this.ref.mode !== 'trade') return;
-    const asked = this.pushes;
-    const [orders, fills] = await Promise.all([this.rest('GET', '/orders', { status: 'open', limit: 100 }), this.rest('GET', '/my_trades', { limit: 100 }), this.readTriggerOrders(), this.readAccount()]);
-    if (!orders.error) this.readOrders(orders.data ?? [], asked);
+    const asked = this.lists.asking();
+    const [orders, fills, triggers] = await Promise.all([this.rest('GET', '/orders', { status: 'open', limit: 100 }), this.rest('GET', '/my_trades', { limit: 100 }), this.readTriggerOrders(), this.readAccount()]);
+    if (!orders.error) this.readOrders(orders.data ?? [], asked, true);
     if (!fills.error) this.readFills(fills.data ?? []);
+    // A part left unread stays so until something is said of it: read again, unless it is being read every 3 s.
+    if (![orders.error, fills.error, triggers].some((no) => no && notNow(no))) this.unread = 0;
+    else if (!this.again && !this.poller && !this.stopped)
+      this.again = setTimeout(() => {
+        this.again = 0;
+        void this.snapshot();
+      }, [1000, 3000, 10_000][Math.min(this.unread++, 2)]) as unknown as number;
   }
 
   /** The account's figures and positions, over REST: Gate's pushes carry changes, not the figures. */
   private async readAccount() {
     if (this.ref.mode !== 'trade') return;
+    const n = { account: this.turns.account.ask(), positions: this.turns.positions.ask() };
     const [a, p] = await Promise.all([this.rest('GET', '/accounts'), this.rest('GET', '/positions', { holding: 'true' })]);
-    if (!a.error && a.data) {
+    if (!a.error && a.data && this.turns.account.takes(n.account)) {
       this.uid ||= String(a.data.user ?? '');
       this.state.twoSided = this.dual = a.data.position_mode ? a.data.position_mode === 'dual' : !!a.data.in_dual_mode;
       this.state.value = num(a.data.total) + num(a.data.unrealised_pnl);
@@ -615,9 +625,25 @@ export class GateConn implements Conn {
       this.available = num(a.data.available);
       this.state.withdrawable = this.available;
     }
-    if (!p.error && Array.isArray(p.data)) this.readPositions(p.data);
+    if (!p.error && Array.isArray(p.data) && this.turns.positions.takes(n.positions)) {
+      this.readPositions(p.data);
+      if (!this.stopped && this.behind(p.data)) setTimeout(() => !this.stopped && this.refresh(), 700);
+    }
+    // Nothing else says how the positions stand: not answered, they are asked for again.
+    if (!this.stopped && [a.error, p.error].some((no) => no && notNow(no) && !/locked/.test(no))) setTimeout(() => !this.stopped && this.refresh(), 2000);
     this.sizes();
     this.changed();
+  }
+
+  /** Each side's size as last pushed, by contract and mode, and when. */
+  private sizesTold = new Map<string, { size: number; at: number }>();
+  /** The list may be a moment behind what was pushed: read again while the two differ, for some seconds. */
+  private behind(list: any[]): boolean {
+    for (const [key, told] of this.sizesTold) {
+      if (Date.now() - told.at > 5000) this.sizesTold.delete(key);
+      else if (num(list.find((p) => `${p.contract}:${p.mode}` === key)?.size) !== told.size) return true;
+    }
+    return false;
   }
 
   private readPositions(list: any[]) {
@@ -664,6 +690,7 @@ export class GateConn implements Conn {
     if (m.channel === 'futures.orders') this.readOrders(list);
     else if (m.channel === 'futures.usertrades') this.readFills(list);
     else if (m.channel === 'futures.autoorders') void this.readTriggerOrders();
+    if (m.channel === 'futures.positions') for (const p of list) if (p.size !== undefined && p.mode) this.sizesTold.set(`${p.contract}:${p.mode}`, { size: num(p.size), at: Date.now() });
     // Positions and balance pushes carry what changed, not all of it: the account is read afresh.
     if (m.channel === 'futures.positions' || m.channel === 'futures.balances' || m.channel === 'futures.usertrades') this.refresh();
   }
@@ -694,39 +721,29 @@ export class GateConn implements Conn {
     };
   }
 
-  /** Orders pushed, or (`asked`: the pushes seen when it was asked for) the open ones listed. */
-  private readOrders(list: any[], asked?: number) {
-    const snapshot = asked !== undefined;
-    if (snapshot) for (const id of this.open.keys()) if (!((this.pushed.get(id) ?? 0) > asked)) this.open.delete(id);
+  /** Orders pushed, or (`asked`) answered with; `whole`: every open one, so any other is gone. */
+  private readOrders(list: any[], asked?: Asked, whole = false) {
+    const idOf = (o: any) => String(o.id_string ?? o.id);
+    if (asked && whole && !this.lists.listed(list.map(idOf), asked)) return;
     for (const o of list) {
       const r = this.readOrder(o);
       if (!r) continue;
-      const id = String(o.id_string ?? o.id);
-      if (snapshot) {
-        // Pushed since it was asked for: the push is the newer word.
-        if ((this.pushed.get(id) ?? 0) > asked) continue;
-      } else {
-        this.pushed.set(id, ++this.pushes);
-        if (this.pushed.size > 500) this.pushed.delete(this.pushed.keys().next().value!);
-      }
-      if (o.status === 'open') {
-        const { status: _s, statusTime: _t, ...open } = r;
-        this.open.set(id, open);
-        continue;
-      }
-      this.open.delete(id);
-      this.closed = [r, ...this.closed.filter((c) => c.oid !== r.oid)].slice(0, 100);
+      const id = idOf(o);
+      const open = o.status === 'open';
+      this.kids.told(r.cloid, id, open ? undefined : { filled: r.origSize - r.size, avg: num(o.fill_price) });
+      if (!this.lists.take(id, r, open, asked) || open || asked) continue;
       const why = WHY[String(o.finish_as)];
-      if (!snapshot && why && num(o.left) !== 0 && !(o.finish_as === 'ioc' && num(o.price) === 0) && !this.kids.has(r.cloid ?? '')) this.hub.env.activity(this.ref.id, `${r.buy ? 'Buy' : 'Sell'} ${r.origSize} ${r.coin}${r.price ? ` @ ${r.price}` : ''}`)('refused', `Gate cancelled it: ${why}`, true);
+      if (why && num(o.left) !== 0 && !(o.finish_as === 'ioc' && num(o.price) === 0) && !this.kids.has(r.cloid)) this.hub.env.activity(this.ref.id, `${r.buy ? 'Buy' : 'Sell'} ${r.origSize} ${r.coin}${r.price ? ` @ ${r.price}` : ''}`)('refused', `Gate cancelled it: ${why}`, true);
     }
     this.listOrders();
   }
 
   /** Price-triggered orders: a position's TP / SL, a part of it, or a stop to open or add. Only the latest read asked for is kept. */
-  private async readTriggerOrders() {
-    const n = ++this.triggerReads;
+  private async readTriggerOrders(): Promise<string | null> {
+    const n = this.turns.triggers.ask();
     const r = await this.rest('GET', '/price_orders', { status: 'open', limit: 100 });
-    if (!r.error && n === this.triggerReads) this.readTriggers(r.data ?? []);
+    if (!r.error && this.turns.triggers.takes(n)) this.readTriggers(r.data ?? []);
+    return r.error;
   }
 
   private readTriggers(list: any[]) {
@@ -889,12 +906,15 @@ export class GateConn implements Conn {
     }
     const id = `r${++this.seq}`;
     const time = now();
+    const signature = await hmac512hex(c.s, apiSignText(channel, param, time));
+    // It may have closed while the request was signed.
+    if (this.ws?.readyState !== WebSocket.OPEN) return 'The line to Gate closed: nothing was sent, try again';
     const reply = new Promise<any>((resolve) => {
       this.waiting.set(id, resolve);
       setTimeout(() => this.waiting.delete(id) && resolve({ header: { status: 'timeout' }, data: { errs: { message: 'Gate did not answer in 10 s: check the order before sending it again' } } }), 10_000);
     });
-    const payload = { req_id: id, timestamp: String(time), api_key: c.k, signature: await hmac512hex(c.s, apiSignText(channel, param, time)), req_param: param, ...(channel === 'futures.order_place' ? { req_header: { 'X-Gate-Channel-Id': PARTNER.gate } } : {}) };
-    this.ws!.send(JSON.stringify({ time, channel, event: 'api', payload }));
+    const payload = { req_id: id, timestamp: String(time), api_key: c.k, signature, req_param: param, ...(channel === 'futures.order_place' ? { req_header: { 'X-Gate-Channel-Id': PARTNER.gate } } : {}) };
+    this.ws.send(JSON.stringify({ time, channel, event: 'api', payload }));
     const m = await reply;
     if (String(m.header?.status) === '200') return null;
     return refusal(m.data?.errs?.label, m.data?.errs?.message);
@@ -972,7 +992,8 @@ export class GateConn implements Conn {
       // One refused stops none of the others.
       first ??= no;
     }
-    if (orders.some((o) => this.orderIds.get(o.oid)?.startsWith('p'))) void this.snapshot();
+    // One that is over and still shown: its end was told while the line was down.
+    if ((first && ENDED.test(first)) || orders.some((o) => this.orderIds.get(o.oid)?.startsWith('p'))) void this.snapshot();
     return first;
   }
 
@@ -1086,7 +1107,7 @@ export class GateConn implements Conn {
   }
 
   async history(): Promise<PastOrder[]> {
-    const past = new Map<number, PastOrder>(this.closed.map((o) => [o.oid, o]));
+    const past = new Map<number, PastOrder>(this.lists.closed.map((o) => [o.oid, o]));
     const r = await this.rest('GET', '/orders', { status: 'finished', limit: 100 });
     for (const o of (r.data ?? []) as any[]) {
       const x = this.readOrder(o);
@@ -1124,40 +1145,55 @@ export class GateConn implements Conn {
         return this.request('futures.order_place', { contract: m.contract, size: this.contracts(m, c.size, c.buy), price: this.px(m, c.price), tif: TIF_IN[c.tif] ?? 'gtc', text: c.id, ...(c.reduceOnly ? { reduce_only: true } : {}) }, what ?? '', what === null);
       }),
     );
+    children.forEach((c, i) => this.kids.answered(c.id, results[i]));
     return results.find((r) => r !== null) ?? null;
-  }
-
-  private idByText(text: string): string | null {
-    for (const [id, o] of this.open) if (o.cloid === text) return id;
-    return null;
   }
 
   async childMove(c: Child, what: string | null): Promise<string | null> {
     if (isSpot(c.coin)) return this.spot.childMove(c, what);
     const m = this.hub.byCoin.get(c.coin);
-    const id = this.idByText(c.id);
+    const id = this.kids.idOf(c.id);
     if (!m) return 'Not traded on Gate';
     if (!id) return 'That order is no longer open';
-    return this.request('futures.order_amend', { order_id: id, price: this.px(m, c.price), size: this.contracts(m, c.size, c.buy) }, what ?? '', what === null);
+    // The price alone: the order keeps its size. `c.size` is what is left, and Gate counts a size with what has filled:
+    // sent, it cut an order that had filled in part, or ended it.
+    const no = await this.request('futures.order_amend', { order_id: id, price: this.px(m, c.price) }, what ?? '', what === null);
+    if (no && ENDED.test(no)) void this.childLook(c);
+    return no;
   }
 
   async childCancel(children: Child[], what: string | null): Promise<string | null> {
     let first: string | null = null;
-    for (const c of children) {
-      if (isSpot(c.coin)) {
-        const not = await this.spot.childCancel(c, what);
-        first ??= not;
-        continue;
-      }
-      const id = this.idByText(c.id);
-      const no = id ? await this.request('futures.order_cancel', { order_id: id }, what ?? '', what === null) : null;
+    await pooled(children, FLATTEN_AT_ONCE, async (c) => {
+      const no = isSpot(c.coin) ? await this.spot.childCancel(c, what) : await this.cancelKid(c, what);
       first ??= no;
-    }
+    });
     return first;
   }
 
-  childState(c: Child): { open: boolean; remaining: number; filled: number; avg: number; known: boolean } {
-    return childOf(c.id, this.state.orders, this.state.fills, [...this.closed, ...this.spot.closed]);
+  private async cancelKid(c: Child, what: string | null): Promise<string | null> {
+    // Gate's id not told yet (its answer was lost, or the line is down): asked for first.
+    if (!this.kids.idOf(c.id)) await this.childLook(c);
+    const id = this.kids.idOf(c.id);
+    if (!id || !this.childState(c).open) return null;
+    const no = await this.request('futures.order_cancel', { order_id: id }, what ?? '', what === null);
+    // Over, and still shown open: its end was told while the line was down.
+    if (no && ENDED.test(no) && this.childState(c).open) void this.childLook(c);
+    return no;
+  }
+
+  childState(c: Child): ChildNow {
+    return isSpot(c.coin) ? this.spot.childState(c, this.state.fills) : this.kids.now(c.id, this.state.orders, this.state.fills, this.lists.closed);
+  }
+
+  async childLook(c: Child): Promise<Look> {
+    if (isSpot(c.coin)) return this.spot.childLook(c);
+    const m = this.hub.byCoin.get(c.coin);
+    if (!m) return 'absent';
+    const asked = this.lists.asking();
+    const said = await became(this.kids, c.id, (id) => this.rest('GET', `/orders/${id}`), () => this.rest('GET', '/orders', { status: 'finished', contract: m.contract, limit: 100 }), (o) => this.readOrders([o], asked));
+    if (said === 'absent') this.lists.none(c.id, asked), this.listOrders();
+    return said;
   }
 }
 

@@ -1,11 +1,20 @@
 /** An account of `cex.ts` on a pretend exchange (`cex.world.ts`), read once and followed: what the random tests set out from. */
+import type { AccountRef } from '../protocol.ts';
 import { unanswered } from './common.ts';
 import { venue, type Name } from './cex.harness.ts';
+import { BitgetConn, BitgetHub } from './bitget.ts';
 import { DIALECTS } from './cex.dialects.ts';
+import { GateConn, GateHub } from './gate.ts';
+import { Bitget, Gate, Q } from './own.dialects.ts';
 import { Clock, Exchange, Net, put, q8, rng, SIDES, type Nature, type Side } from './cex.world.ts';
 
+/** Those of `cex.ts`, and the two with a connection of their own. */
+export type Any = Name | 'bitget' | 'gate';
+
 /** What is each exchange's own. */
-export const OWN: Record<Name, Partial<Nature>> = {
+export const OWN: Record<Any, Partial<Nature>> = {
+  bitget: { lag: 600 },
+  gate: { lag: 600 },
   // Nothing says which of the two it does.
   binance: { stays: true },
   bybit: { keepsId: true },
@@ -16,6 +25,19 @@ export const OWN: Record<Name, Partial<Nature>> = {
 export const CALM: Nature = { hedge: false, tidy: true, stays: false, keepsId: false, lag: 0, latency: [5, 40], refuse: 0, lose: 0, miss: 0, hang: 0, thin: 0.25 };
 /** A line that loses requests and answers, and takes up to a second each way. */
 export const ROUGH: Partial<Nature> = { latency: [10, 900], lose: 0.04, miss: 0.04, hang: 0.01, thin: 0.5, refuse: 0.03 };
+
+/** Bitget's or Gate's hub with its two markets listed, nothing opened, and an account on it. */
+function own(name: 'bitget' | 'gate', env: any): { hub: any; conn: () => any } {
+  const hub: any = name === 'bitget' ? new BitgetHub('mainnet', env) : new GateHub('mainnet', env);
+  const both = { pxDecimals: 1, tick: 0.1, maxLeverage: 100 };
+  const [perp, spot] = [{ ...both, coin: 'BTC', szDecimals: name === 'gate' ? 4 : 3, minUsd: 5, step: 0.001, minQty: 0.001, symbol: 'BTCUSDT', contract: 'BTC_USDT', q: Q, minContracts: 1 }, { ...both, coin: 'BTC/USDT', szDecimals: 5, minUsd: 1, step: 0.00001, minQty: 0.00001, symbol: 'BTCUSDT', pair: 'BTC_USDT' }];
+  hub.byCoin.set('BTC', perp);
+  if (name === 'bitget') hub.bySymbol.set('BTCUSDT', perp), hub.byCoin.set('BTC/USDT', spot), hub.spotBySymbol.set('BTCUSDT', spot);
+  else hub.byContract.set('BTC_USDT', perp), hub.spot.byCoin.set('BTC/USDT', spot), hub.spot.byPair.set('BTC_USDT', spot);
+  hub.markets.set('BTC', perp).set('BTC/USDT', spot);
+  const ref = { id: 'acct', venue: name, network: 'mainnet', owner: 'key', label: `${name} 1`, mode: 'trade', agent: 'key', validUntil: 0, created: 0 } as AccountRef;
+  return { hub, conn: () => (name === 'bitget' ? new BitgetConn(ref, hub) : new GateConn(ref, hub)) };
+}
 
 export interface Trip {
   c: any;
@@ -30,11 +52,11 @@ export interface Trip {
 }
 
 /** An account on a pretend exchange, its lines up and read once. */
-export async function open(name: Name, seed: number, nature: Nature): Promise<Trip & { close: () => void }> {
+export async function open(name: Any, seed: number, nature: Nature): Promise<Trip & { close: () => void }> {
   const clock = new Clock();
   const x = new Exchange(clock, nature, rng(seed));
   const net = new Net(clock, x);
-  net.dialect = new DIALECTS[name as keyof typeof DIALECTS](x, net);
+  net.dialect = new { ...DIALECTS, bitget: Bitget, gate: Gate }[name](x, net);
   const undo = put(clock, net);
   const problems: string[] = [];
   /** What the exchange undid after taking it, as the person is told. */
@@ -45,14 +67,16 @@ export async function open(name: Name, seed: number, nature: Nature): Promise<Tr
     activity: (_: string, what: string) => (state: string, detail: string, late?: boolean) => void (late && notes.push(`${what}: ${detail}`)),
     auth: () => ({}),
   };
-  const { hub, conn } = venue(name, env);
+  const older = name === 'bitget' || name === 'gate';
+  const { hub, conn } = older ? own(name, env) : venue(name, env);
   const c = conn();
 
   // What is shown never goes back: an order gone stays gone, a position's sizes come in the order they were.
   const gone = new Map<number, string>();
   const risen = new Map<number, { at: number; as: string; what: string }>();
   // How long a list that was late on its way may be believed before another puts it right.
-  const soon = nature.lose ? 5_000 : nature.latency[1];
+  // Gate's positions come by its list alone, read again while that is behind what it pushed.
+  const soon = nature.lose ? 5_000 : nature.latency[1] + (name === 'gate' ? nature.lag + 1_000 : 0);
   const words = (o: any) => `${o.kind} ${o.trigger ?? o.price}`;
   let shown = new Map<number, string>();
   const at: Record<Side, number> = { long: 0, short: 0 };
@@ -80,6 +104,11 @@ export async function open(name: Name, seed: number, nature: Nature): Promise<Tr
   const time = () => `${((clock.now - 1_766_534_400_000) / 1000).toFixed(2)} s`;
 
   const quote = () => {
+    if (older) {
+      for (const coin of ['BTC', 'BTC/USDT']) hub.books[coin] = { bid: x.bid, ask: x.ask };
+      hub.marks.BTC = x.mark;
+      return c.priced();
+    }
     for (const [coin, by] of [['BTC', hub.bySymbol], ['BTC/USDT', hub.spotBySymbol]] as const) {
       const m = hub.byCoin.get(coin);
       if (m && by.size) hub.quote(m, x.bid, x.ask);
@@ -101,13 +130,25 @@ export async function open(name: Name, seed: number, nature: Nature): Promise<Tr
   hub.followed = new Set(['BTC', 'BTC/USDT']);
   hub.add(c);
   quote();
-  for (let i = 0; i < 1800 && !c.loaded; i++) await clock.advance(50);
-  if (!c.loaded) throw new Error(`${name} never read the account`);
+  const loaded = () => (name === 'bitget' ? c.ws && c.spotKnown : name === 'gate' ? c.ws && c.spot.known && c.spot.up : c.loaded);
+  for (let i = 0; i < 1800 && !loaded(); i++) await clock.advance(50);
+  if (!loaded()) throw new Error(`${name} never read the account`);
   await clock.advance(1500);
 
   // Each order's own answer against what became of it: taken when it said so, not there when it said no.
-  const send = c.send.bind(c);
-  c.send = async (asks: any[]) => {
+  const send = c.send?.bind(c);
+  if (older) {
+    const place = c.childPlace.bind(c);
+    c.childPlace = async (list: any[], what: string | null) => {
+      const no: string | null = await place(list, what);
+      for (const a of list) {
+        const there = x.all.some((o) => o.cid === a.id);
+        if (no === null && !there) problems.push(`${time()}: said to be taken, and the exchange never had it: ${a.buy ? 'buy' : 'sell'} ${a.size} @${a.price}`);
+        if (no !== null && !unanswered(no) && there && list.length === 1) problems.push(`${time()}: refused ("${no}"), and the exchange has it: ${a.buy ? 'buy' : 'sell'} ${a.size} @${a.price}`);
+      }
+      return no;
+    };
+  } else c.send = async (asks: any[]) => {
     const no: (string | null)[] = await send(asks);
     asks.forEach((a, i) => {
       const there = x.all.find((o) => o.cid === a.id);

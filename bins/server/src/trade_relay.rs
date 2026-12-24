@@ -136,6 +136,7 @@ pub static EXCHANGES: [Exchange; 7] = [
             ("GET", "/api/v4/futures/usdt/accounts"),
             ("GET", "/api/v4/futures/usdt/positions"),
             ("GET", "/api/v4/futures/usdt/orders"),
+            ("GET", "/api/v4/futures/usdt/orders/{}"),
             ("GET", "/api/v4/futures/usdt/my_trades"),
             ("GET", "/api/v4/futures/usdt/price_orders"),
             ("GET", "/api/v4/futures/usdt/account_book"),
@@ -154,6 +155,7 @@ pub static EXCHANGES: [Exchange; 7] = [
             ("GET", "/api/v4/spot/accounts"),
             ("GET", "/api/v4/spot/open_orders"),
             ("GET", "/api/v4/spot/orders"),
+            ("GET", "/api/v4/spot/orders/{}"),
             ("GET", "/api/v4/spot/my_trades"),
             ("POST", "/api/v4/spot/orders"),
             ("PATCH", "/api/v4/spot/orders/{}"),
@@ -686,7 +688,7 @@ mod tests {
             assert!(refuse(g, &signed(g, "POST", p)).is_some(), "{p}");
         }
         // Spot: its orders and what it holds, nothing of its loans, small-balance swaps or price orders.
-        for (m, p) in [("GET", "/api/v4/spot/accounts"), ("POST", "/api/v4/spot/orders"), ("PATCH", "/api/v4/spot/orders/30784435"), ("DELETE", "/api/v4/spot/orders/30784435"), ("DELETE", "/api/v4/spot/orders/t-td1a2b")] {
+        for (m, p) in [("GET", "/api/v4/spot/accounts"), ("POST", "/api/v4/spot/orders"), ("PATCH", "/api/v4/spot/orders/30784435"), ("DELETE", "/api/v4/spot/orders/30784435"), ("DELETE", "/api/v4/spot/orders/t-td1a2b"), ("GET", "/api/v4/spot/orders/t-td1a2b"), ("GET", "/api/v4/futures/usdt/orders/t-td1a2b")] {
             assert_eq!(refuse(g, &signed(g, m, p)), None, "{m} {p}");
         }
         for (m, p) in [("POST", "/api/v4/spot/cross_liquidate_orders"), ("DELETE", "/api/v4/spot/orders"), ("PATCH", "/api/v4/spot/accounts"), ("POST", "/api/v4/spot/price_orders"), ("PATCH", "/api/v4/futures/usdt/orders/1")] {
