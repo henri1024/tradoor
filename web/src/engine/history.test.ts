@@ -32,7 +32,7 @@ function fakeBinance(until: () => number, direct?: { status: number; asked: numb
     const url = new URL(href);
     const limit = Number(url.searchParams.get('limit'));
     const end = Math.min(Number(url.searchParams.get('endTime') ?? until()), until());
-    const start = Number(url.searchParams.get('startTime') ?? end - (limit - 1) * MINUTE);
+    const start = Number(url.searchParams.get('startTime') ?? (Math.floor(end / MINUTE) - limit + 1) * MINUTE);
     const rows: unknown[][] = [];
     for (let t = Math.ceil(start / MINUTE) * MINUTE; t <= end && rows.length < limit; t += MINUTE) rows.push([t, '1', '2', '0.5', '1.5', '10']);
     // The newest `limit` of them, as Binance answers an end time.
@@ -57,6 +57,35 @@ Deno.test('a series asked for again takes in the bars that closed since it was l
     const newest = series.cols.time[series.cols.time.length - 1]!;
     // The last closed minute: the one before the minute forming now.
     assertEquals(newest, Math.floor(now / MINUTE) * MINUTE - MINUTE, 'the bars closed since are in');
+  } finally {
+    restore();
+  }
+});
+
+/** The bars of `cols` whose next one is not the minute after. */
+const breaks = (time: Float64Array): number => time.reduce((n, t, i) => n + (i > 0 && t - time[i - 1]! !== MINUTE ? 1 : 0), 0);
+
+Deno.test('bars held from long ago are not drawn beside today\'s: scrolling back reads what is between, then joins them', async () => {
+  const now = Date.now();
+  // Held to twenty days ago, as where the server's files stopped: further back than a refresh's pages reach.
+  let until = now - 20 * 24 * 60 * MINUTE;
+  const restore = fakeBinance(() => until);
+  try {
+    const series = new Series('binance-perp:BTCUSDT|1m|hole', parseMarket('binance-perp:BTCUSDT')!, '1m', 'exchange', []);
+    await series.ensure(20);
+    const oldest = series.cols.time[0]!;
+    // A market held back to its listing has read all there is, until a hole opens.
+    series.exhausted = true;
+    until = now;
+    await series.ensure(20);
+    const newest = Math.floor(now / MINUTE) * MINUTE - MINUTE;
+    assertEquals(series.cols.time[series.cols.time.length - 1], newest, 'the chart is current');
+    assertEquals(breaks(series.cols.time), 0, 'with no jump over the days not read');
+    assertEquals(series.cols.time[0]! > oldest + 24 * 60 * MINUTE, true, 'the bars from before them wait');
+    for (let i = 0; i < 5 && series.cols.time[0]! > oldest; i += 1) assertEquals(await series.older(), true);
+    // Whole pages are read, so the last of them may reach past the first bar held.
+    assertEquals(series.cols.time[0]! <= oldest, true, 'joined once the days between are in');
+    assertEquals(breaks(series.cols.time), 0, 'every minute from the first held to now');
   } finally {
     restore();
   }

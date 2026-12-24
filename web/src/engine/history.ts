@@ -227,6 +227,15 @@ const registry = new Map<string, Series>();
 export class Series {
   cols: Cols = emptyCols();
   exhausted = false;
+  /**
+   * Older bars held apart from `cols`, a stretch between them not read yet:
+   * the pages since them ran out first (`tailFrom`), as where the server's
+   * files stopped weeks ago. Joined at once, a chart drew the two as
+   * neighbours, a jump in price that never was. Scrolling back reads the
+   * stretch first (`olderChunk`), and they are joined once it is whole. With
+   * them, when the first bar after them opens.
+   */
+  private behind: [Cols, number] | null = null;
   private readonly listeners = new Set<() => void>();
   private chain: Promise<unknown> = Promise.resolve();
   private tailAt = 0;
@@ -282,9 +291,9 @@ export class Series {
       // next one closed: an hour on an hour's bars. Nothing closed, nothing
       // is asked; the exchange not answering leaves what is held.
       if (held) {
-        const before = this.cols.time.length;
+        const was = this.cols;
         await this.tail().catch(() => undefined);
-        if (this.cols.time.length !== before) this.emit();
+        if (this.cols !== was) this.emit();
       }
     });
     // The rest a chunk at a time, each queued anew behind whatever was asked
@@ -319,8 +328,7 @@ export class Series {
       const newest = this.partitions.length > 0 ? this.partitions[this.partitions.length - 1]!.lastOpen : 0;
       const [, tail] = await Promise.all([this.loadPartitions(bars), this.tailFrom(intervalEnd(this.interval, newest))]);
       const held = this.cols.time;
-      const from = held.length > 0 ? intervalEnd(this.interval, held[held.length - 1]!) : 0;
-      this.cols = joinCols(this.cols, sliceCols(tail, lowerBound(tail.time, from)));
+      this.addTail(tail, held.length > 0 ? intervalEnd(this.interval, held[held.length - 1]!) : 0);
     }
     while (this.cols.time.length < bars && !this.exhausted) {
       if ((await this.olderChunk(bars - this.cols.time.length)) === 0) this.exhausted = true;
@@ -351,7 +359,28 @@ export class Series {
     });
   }
 
+  /** Add the bars read since `from`, or start from them where they do not reach back that far. */
+  private addTail([cols, whole]: [Cols, boolean], from: number): void {
+    if (whole) this.cols = joinCols(this.cols, sliceCols(cols, lowerBound(cols.time, from)));
+    else {
+      // Already apart from older bars: those between the two holes are read again with them.
+      this.behind ??= [this.cols, from];
+      this.cols = cols;
+      this.exhausted = false;
+    }
+  }
+
   private async olderChunk(want: number): Promise<number> {
+    if (this.behind) {
+      const [older, from] = this.behind;
+      const added = await this.pageBack(Math.min(want, Math.ceil((this.cols.time[0]! - from) / intervalMs(this.interval))));
+      // The exchange having no more before they are reached leaves nothing to wait for.
+      if (this.cols.time[0]! > from && !this.exhausted) return added;
+      this.behind = null;
+      this.exhausted = false;
+      this.cols = joinCols(older, this.cols);
+      return 1;
+    }
     if (this.source === 'archive' && this.partitions.length > 0) return this.loadPartitions(want);
     const end = this.cols.time[0];
     const got = this.source === 'exchange' && kept && end !== undefined ? await kept(this.key, end, want) : null;
@@ -446,32 +475,33 @@ export class Series {
     // A bar that closed seconds ago may have been read before the exchange had it
     // final: asked for again, the newer copy wins (joinCols).
     const from = Date.now() - intervalEnd(this.interval, last) < YOUNG_BAR_MS ? last : intervalEnd(this.interval, last);
-    const tail = await this.tailFrom(from);
-    this.cols = joinCols(this.cols, sliceCols(tail, lowerBound(tail.time, from)));
+    this.addTail(await this.tailFrom(from), from);
   }
 
-  /** The bars that closed since `from`, without touching what is held. */
-  private async tailFrom(from: number): Promise<Cols> {
+  /** The bars that closed since `from`, without touching what is held, and whether they reach back to it. */
+  private async tailFrom(from: number): Promise<[Cols, boolean]> {
     this.tailAt = Date.now();
     const now = Date.now();
-    if (from <= 0 || intervalEnd(this.interval, from) > now) return emptyCols(); // the next bar has not closed yet
+    if (from <= 0 || intervalEnd(this.interval, from) > now) return [emptyCols(), true]; // the next bar has not closed yet
     const limit = pageLimit(this.ref);
     const pages: Cols[] = [];
+    let whole = true;
     if ((now - from) / intervalMs(this.interval) < limit - 1) {
       pages.push((await klines(this.ref, this.interval, { start: from, end: now })).cols);
     } else {
       // A long gap — the recorder has not run for a while. Newest first, so the
       // chart is current even if the pages run out before the gap is closed.
       let end = now;
-      for (let i = 0; i < MAX_TAIL_PAGES; i += 1) {
+      whole = false;
+      for (let i = 0; i < MAX_TAIL_PAGES && !whole; i += 1) {
         const page = await klines(this.ref, this.interval, { end });
-        if (page.cols.time.length === 0) break;
         pages.unshift(page.cols);
-        if (page.cols.time[0]! <= from || page.raw < limit) break;
+        // A page not full, an empty one too, is all the exchange has.
+        whole = page.raw < limit || page.cols.time[0]! <= from;
         end = page.cols.time[0]! - 1;
       }
     }
-    return concatCols(pages);
+    return [concatCols(pages), whole];
   }
 }
 
