@@ -779,6 +779,22 @@ frees a dropped one lazily, so a context per mount blanks charts after a few tab
 switches. A hidden chart is not drawn but keeps its bars and streams, and shows
 again at once.
 
+**The minimap** (`workspace/Minimap.tsx`, its sums in `lib/minimap.ts`) is a strip
+along the foot with the history of the chart in use and the stretch it shows lit
+on it, or under each chart whose own button asks for one. It goes back as far as the chart can be
+taken at its timeframe and opens on 43,200 of its bars (a month of 1m): on seven
+years a minute chart's window is a hair at the right edge. Its line is the
+market's daily bars, read whole and in finer ones for a short stretch, never the
+chart's own: a minute chart holds days, not years. The worker's side is
+`engine/mini.ts`, fetched with the first minimap shown. It tells the page the
+chart's window after each drawn frame, on a port for each strip, and takes the
+chart where its strip is moved to. How far that goes is held to 138 days on 1m and 347
+on the longer minutes, or what the reader sets (`lib/minimap-days.ts`, at most 365
+and 730), as the engine works over every bar it holds each time one closes; 1h and
+above go back to the start.
+Older bars are read by one reader per chart, whose target a drag moves on; a read
+per step would each fetch a file more.
+
 ## Why these choices
 
 - **WebGL2 written by hand, not wgpu.** Measured on this renderer: 11 KB gzip

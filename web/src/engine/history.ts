@@ -201,7 +201,7 @@ export interface CandleSeries {
   readonly source: SeriesSource;
   subscribe(listener: () => void): () => void;
   ensure(bars: number): Promise<void>;
-  older(): Promise<boolean>;
+  older(want?: number): Promise<boolean>;
   refreshTail(force?: boolean): Promise<void>;
 }
 
@@ -327,11 +327,11 @@ export class Series {
     }
   }
 
-  /** Load bars older than the oldest held. Resolves false once there are none. */
-  older(): Promise<boolean> {
+  /** Load bars older than the oldest held, `want` or a few more. Resolves false once there are none. */
+  older(want = OLDER_BARS): Promise<boolean> {
     return this.run(async () => {
       if (this.exhausted) return false;
-      const added = await this.olderChunk(OLDER_BARS);
+      const added = await this.olderChunk(want);
       if (added === 0) this.exhausted = true;
       else this.emit();
       return added > 0;

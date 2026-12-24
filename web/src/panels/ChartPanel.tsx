@@ -59,7 +59,7 @@ import { tfLabel, tfMs } from '../lib/timeframes';
 import { tfSay } from '../lib/timeframe-say';
 import { collapseFills } from '../lib/fill-marks';
 import { tabsOf, TPO_SPLITS, tpoFits, type ChartPanelState } from '../workspace/model';
-import { behindMaximized, doc, focusedPanelId, keptPaused, marketOf, maximized, onStopped, patchPanel, setPanelMarket, setPanelTimeframe, setThemeValue, timeframeOf, toggleMaximized } from '../workspace/store';
+import { behindMaximized, doc, focusedPanelId, keptPaused, marketOf, maximized, minimapAt, onStopped, patchPanel, setPanelMarket, setPanelTimeframe, setThemeValue, showMinimap, timeframeOf, toggleMaximized } from '../workspace/store';
 import { tl, tlf, tlx } from '../lib/i18n';
 
 // A desktop no longer kept paused: its charts, held off screen, are freed.
@@ -81,6 +81,8 @@ const REPLAY_STEPS = [
   { label: '1D', ms: 86_400_000 },
 ];
 const LiveEntry = lazy(() => import('../trade/LiveEntry'));
+/** Under one chart here, or along the workspace's foot (workspace/Layout). */
+export const Minimap = lazy(() => import('../workspace/Minimap').then((m) => ({ default: m.Minimap })));
 const PhoneDesktops = lazy(() => import('../components/Desktops').then((m) => ({ default: m.PhoneDesktops })));
 const DrawingSettings = lazy(() => import('../components/DrawingSettings').then((m) => ({ default: m.DrawingSettings })));
 const StudySettings = lazy(() => import('../components/StudySettings').then((m) => ({ default: m.StudySettings })));
@@ -3238,6 +3240,9 @@ function ChartPanelMount(props: ChartPanelProps & { lost: () => void }) {
       <Show when={drawSheet()}>
         <DrawingSheet target={() => (controllersChanged(), chartControllers.get(id))} onClose={() => setDrawSheet(false)} />
       </Show>
+      <Show when={minimapAt(id) && !mobile()}>
+        <Minimap of={id} />
+      </Show>
       <div class="rangebar" classList={{ mbar: mobile() }} hidden={props.barless}>
         <Show
           when={!mobile()}
@@ -3280,6 +3285,20 @@ function ChartPanelMount(props: ChartPanelProps & { lost: () => void }) {
               </button>
             )}
           </For>
+          <Show when={!props.training}>
+            <span class="sep" />
+            <button
+              class="tb mini-btn"
+              classList={{ on: minimapAt(id) }}
+              aria-pressed={minimapAt(id)}
+              aria-label={tl('Minimap')}
+              data-tip={minimapAt(id) ? 'Hide the minimap' : 'Minimap: see where you are in the history and jump to a date'}
+              onClick={() => showMinimap(id, !minimapAt(id))}
+            >
+              <Icon name="minimap" size={11} />
+              <span>{tl('Minimap')}</span>
+            </button>
+          </Show>
         </Show>
         <span class="spacer" />
         <Show when={status().error}>{(err) => <span class="warn" data-tip={err()}>▲ {err()} · </span>}</Show>

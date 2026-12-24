@@ -49,6 +49,7 @@ const PATHS = {
   callout: 'M3 4h18v11H11l-5 5v-5H3z',
   flag: 'M5 21V3M5 4h13l-3 4 3 4H5',
   pin: 'M12 22s-6-7-6-12a6 6 0 0 1 12 0c0 5-6 12-6 12zM12 10h.01',
+  tack: 'M8 3h8l-1.5 7 3.5 4v1H6v-1l3.5-4zM12 15v6',
   regression: 'M3 15L21 5M3 20L21 10M3 10L21 0.5',
   flat: 'M3 18L21 8M3 6h18',
   disjoint: 'M3 16L12 8M12 20l9-8',
@@ -140,6 +141,8 @@ const PATHS = {
   /** The chart's types: candles, a line through the closes, a footprint's rows, TPO's letters stacked by price. */
   candles: 'M7 3v3M7 18v3M5 6h4v12H5zM17 4v4M17 14v4M15 8h4v6h-4z',
   linechart: 'M3 17l5-6 4 3 9-9',
+  /** A strip with a window on it. */
+  minimap: 'M3 8h18v8H3zM9 5v14M15 5v14',
   footprint: 'M3 4h18v16H3zM12 4v16M3 9h18M3 14h18',
   tpo: 'M4 4h3M4 8h8M4 12h14M4 16h9M4 20h4',
   check: 'M5 12l4.5 4.5L19 7',

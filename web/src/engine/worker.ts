@@ -133,7 +133,7 @@ interface ProfileSpec {
   from: string;
 }
 
-const scope = self as unknown as { postMessage(msg: FromWorker, transfer?: Transferable[]): void; onmessage: ((e: MessageEvent<ToWorker>) => void) | null };
+const scope = self as unknown as { postMessage(msg: FromWorker, transfer?: Transferable[]): void; onmessage: ((e: MessageEvent<ToWorker>) => void) | null; tradoorMini?: typeof import('./mini').mini };
 const post = (msg: FromWorker): void => scope.postMessage(msg);
 /**
  * When a load that failed is tried again by itself: a throttled exchange once
@@ -287,11 +287,11 @@ class Slot {
   /** What market buyers took in the bars the stream is on, by their open. */
   private readonly takers = new Map<number, number>();
   private market = '';
-  private timeframe = '';
+  timeframe = '';
   private bars = CHART_BARS;
   /** Bars a backtest asked to be held, past the usual: the window keeps them. */
   private depth = 0;
-  private series: CandleSeries | null = null;
+  series: CandleSeries | null = null;
   /** Closed bars at the chart's timeframe, as the engine holds them. */
   private closed: Cols = emptyCols();
   /** Bars the stream closed that stored history and REST do not cover yet. */
@@ -311,12 +311,12 @@ class Slot {
   /** Footprint columns stand in for the candles: their cells change twice a second, and each frame writes hundreds of figures. */
   footprint = false;
   /** A bar replay's cursor: bars opening from here on are hidden. Null when live. */
-  private replayAt: number | null = null;
+  replayAt: number | null = null;
   /** The bars the engine holds, newest last, and what it holds at rest (see WINDOW_BARS). */
-  private window = Number.POSITIVE_INFINITY;
+  window = Number.POSITIVE_INFINITY;
   private rest = Number.POSITIVE_INFINITY;
   private feed: LiveFeedEngine | null = null;
-  private gen = 0;
+  gen = 0;
   private cleanup: (() => void)[] = [];
   private status: ChartStatus = { loading: false, error: null, bars: 0, source: null, live: 'off', relayed: false, exhausted: false };
   private legendSent: unknown = null;
@@ -344,7 +344,7 @@ class Slot {
   private viewTimer: ReturnType<typeof setTimeout> | undefined;
   /** The closed bars of the market chosen are drawn: until they are, the
    *  forming bar waits, for the chart on screen is still the last market's. */
-  private candlesIn = false;
+  candlesIn = false;
   private demo: ReturnType<typeof setInterval> | undefined;
   /** Its tab is not shown: nothing is drawn, everything else carries on. */
   hidden = false;
@@ -557,7 +557,7 @@ class Slot {
   }
 
   /** Older bars read by `ask`, the status told as it goes; `done` once they are in, unless the chart has moved on. */
-  private async readOlder(series: CandleSeries, ask: () => Promise<unknown>, done?: () => void): Promise<void> {
+  async readOlder(series: CandleSeries, ask: () => Promise<unknown>, done?: () => void): Promise<void> {
     const gen = this.gen;
     this.setStatus({ loading: true });
     try {
@@ -903,6 +903,7 @@ class Slot {
       this.refold();
       // No bars to hold a place in: those that come later are drawn as they do.
       this.stay = 0;
+      scope.tradoorMini?.loaded(this);
       this.reach();
       if (this.replayAt !== null) this.postReplay();
       if (!early) this.startLive(gen, tf);
@@ -968,7 +969,7 @@ class Slot {
     return t.length > 0 ? t[t.length - 1]! : Number.NEGATIVE_INFINITY;
   }
 
-  private refold(): void {
+  refold(): void {
     const series = this.series;
     if (!series) return;
     if (Number.isFinite(this.window)) {
@@ -1533,6 +1534,7 @@ class Slot {
       }
       const e = this.engine;
       this.heat?.postMessage([e.visible_from(), e.right_room(), e.bar_time_at(0) ?? NaN, e.bar_time_at(1e9) ?? NaN, e.price_at(0), e.price_at(500), e.price_at(1000), legend.axisX, legend.panes[legend.panes.findIndex((p: { group: string }) => p.group === 'price') + 1]?.top]);
+      scope.tradoorMini?.tell(this);
       this.askOlderFootprint();
       this.flushEvents();
     }
@@ -1635,11 +1637,12 @@ const calls: Handlers = {
     for (const t of times.slice(0, 40)) out.push(await rangeCols(market, interval, t, t + barMs).catch(() => null));
     return out;
   },
-  marketBars: async ({ market, timeframe, bars }) => {
+  marketBars: async ({ market, timeframe, bars, all }) => {
     const held = await hold(market, timeframe, bars);
     try {
-      const c = held.series.cols;
-      const k = lastBars(foldNow(timeframe, c), bars);
+      // What is held is still of use where the exchange, asked for what is older yet, does not answer.
+      while (all && (await held.series.older().catch(() => false)));
+      const k = lastBars(foldNow(timeframe, held.series.cols), all ? 1e9 : bars);
       return { ...copyBars(k), barMs: held.tf.barMs, decimals: precisionOf(k) };
     } finally {
       held.release();
@@ -1735,6 +1738,9 @@ function tick(): void {
   schedule();
 }
 
+/** The minimap's side of the engine, a file of its own fetched with the first one shown, from where the page says: once, for two reads of it may end in either order and its messages with them. */
+let miniIn: Promise<unknown> | undefined;
+
 /** What the layout keeps in step across its charts, as the page's switches say. */
 let syncCrosshair = false;
 let syncTime = false;
@@ -1766,6 +1772,13 @@ function handle(msg: ToWorker): void {
   }
   if (msg.t === 'call') {
     void answer(msg.req, msg.name, msg.args);
+    return;
+  }
+  if (msg.t === 'mini' || msg.t === 'go') {
+    void (miniIn ??= import(/* @vite-ignore */ msg.url!)).then(
+      () => scope.tradoorMini!.hear(msg, slots, info, intervalMs),
+      () => (miniIn = undefined),
+    );
     return;
   }
   if (msg.t === 'timeZone') {

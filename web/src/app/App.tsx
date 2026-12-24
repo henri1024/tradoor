@@ -41,6 +41,7 @@ import {
   focusedPanel,
   focusPanel,
   marketOf,
+  minimapOn,
   patchPanel,
   resetWorkspace,
   saveNow,
@@ -49,6 +50,7 @@ import {
   setPanelMarket,
   setLinkMarket,
   setPanelTimeframe,
+  switchMinimap,
   syncWithServer,
   targetChart,
   timeframeOf,
@@ -134,6 +136,7 @@ function commands(): Command[] {
     { group: 'App', label: 'Settings and colours…', run: () => setOverlay({ kind: 'settings' }) },
     { group: 'App', label: 'Frost Script — write an indicator of your own', run: () => setEditing({ panelId: targetChart()?.id }) },
     { group: 'App', label: railHidden() ? 'Show drawing tools' : 'Hide drawing tools', hint: keyLabel('rail'), run: () => hideRail(!railHidden()) },
+    { group: 'App', label: minimapOn() ? 'Hide the minimap' : 'Minimap: see where you are in the history and jump to a date', run: () => switchMinimap() },
     { group: 'App', label: 'Keyboard shortcuts', hint: '?', run: () => setOverlay({ kind: 'help' }) },
     { group: 'App', label: 'Support tradoor', run: () => setOverlay({ kind: 'referrals' }) },
     {

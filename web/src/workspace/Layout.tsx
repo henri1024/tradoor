@@ -13,9 +13,9 @@ import { unread } from '../lib/alerts';
 import { Icon } from '../lib/icons';
 import { symbolOf } from '../lib/markets';
 import { tfLabel } from '../lib/timeframes';
-import { ChartPanel } from '../panels/ChartPanel';
+import { ChartPanel, Minimap } from '../panels/ChartPanel';
 import { activate, addPanel, bareChart, inDock, LINK_COLORS, movePanel, newPanel, PANEL_TITLE, PANEL_TYPES, removePanel, setSizes, shares, tabsOf, type DropZone, type LayoutNode, type Panel, type PanelType, type SplitNode, type TabsNode } from './model';
-import { doc, focusedPanelId, focusPanel, marketOf, maximized, setMaximized, setPanelLink, targetChart, timeframeOf, update } from './store';
+import { doc, focusedPanelId, focusPanel, FOOT, marketOf, maximized, minimapAt, setMaximized, setPanelLink, targetChart, timeframeOf, update } from './store';
 import { tl, tlf, tlx } from '../lib/i18n';
 
 // A phone's shell: only a phone needs it, so the wide screen's first download does not carry it.
@@ -101,6 +101,9 @@ export function Layout() {
             </div>
             <Show when={anyDocked(doc.root) || dragging()}>
               <Dock />
+            </Show>
+            <Show when={minimapAt(FOOT)}>
+              <Minimap />
             </Show>
           </>
         }

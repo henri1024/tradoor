@@ -1,0 +1,19 @@
+/* The minimap: a row along the workspace's foot, or what a dock at the bottom leaves of its own. */
+.workspace:has(> .mini):not(:has(> .dock.bottom:not(.empty))) { padding-bottom: 40px; }
+.mini { position: absolute; z-index: 34; right: 0; bottom: 0; display: flex; align-items: center; gap: 6px; height: 37px; padding: 0 3px 0 8px; border-top: 1px solid var(--border); background: var(--surface); }
+.workspace:has(> .mini) > .dock.bottom:not(.empty) { right: auto; max-width: 50%; }
+.workspace:has(> .mini) > .dock:not(.bottom) { bottom: 37px; }
+.workspace:has(> .mini) > .dock-fly:not(.bottom) { bottom: 40px; }
+/* Under a chart of its own: a row of its panel. */
+.mini.under { position: relative; z-index: auto; flex: none; gap: 4px; padding-left: 4px; }
+.mini-name, .mini-span { display: inline-flex; flex: none; align-items: center; justify-content: center; font-size: .6875rem; }
+.mini-name { font-weight: 700; }
+.mini-span { min-width: 34px; height: 20px; padding: 0 6px; border: 1px solid var(--border); border-radius: 3px; color: var(--muted); font-size: .625rem; }
+.mini-span:hover { border-color: var(--primary); color: var(--text); }
+.mini-name > span, .mini-span > span, .mini-none > span { text-box: trim-both cap alphabetic; }
+.mini-strip { position: relative; flex: 1; min-width: 0; height: 100%; overflow: hidden; touch-action: none; }
+.mini-strip canvas { position: absolute; inset: 0; display: block; pointer-events: none; }
+.mini-none { position: absolute; inset: 0; display: inline-flex; align-items: center; justify-content: center; color: var(--dim); font-size: .6875rem; pointer-events: none; }
+.mini > .iconbtn { flex: none; height: 24px; }
+.mini > .iconbtn.on { color: var(--primary); }
+.mini > .iconbtn + .iconbtn { margin-left: -6px; }

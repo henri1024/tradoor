@@ -3,10 +3,14 @@
  * share (`TabsNode.dock`), so the rest closes over its place and it goes back
  * exactly where it was. Loaded with the dock itself.
  */
+import { createSignal } from 'solid-js';
 import { findNode, findParent, movePanel, normalize, tabsOf, uid, type LayoutNode, type Panel, type TabsNode, type WorkspaceDoc } from './model';
 
 export type DockSide = 'left' | 'right' | 'bottom';
 export const DOCK_SIDES: readonly DockSide[] = ['left', 'right', 'bottom'];
+
+/** The dock's rail while it stands at the bottom with something in it: the minimap takes the rest of its row. */
+export const [dockRail, setDockRail] = createSignal<HTMLElement | null>(null);
 
 /** What a panel put straight into the dock slides out at. */
 export const DOCK_SIZE: [number, number] = [340, 460];

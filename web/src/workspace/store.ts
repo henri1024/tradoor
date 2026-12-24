@@ -12,6 +12,7 @@ import { readJson, readPref, writePref } from '../lib/prefs';
 import { panelTimeframe, tabsOf, validate, type ChartPanelState, type LinkColor, type Panel, type SyncState, type WorkspaceDoc } from './model';
 import { firstWorkspace } from './first';
 import { aheadOf, keepMarkets, merge, merge3, moveTo, pack, sameDoc, unpack } from './desktops';
+import { miniDays, type MiniDays } from '../lib/minimap-days';
 import { allTimeframes } from '../lib/timeframes';
 
 const LOCAL_KEY = 'workspace';
@@ -101,6 +102,28 @@ export function toggleMaximized(id: string): void {
   focusPanel(id);
   setMaximized((m) => (m !== null && tabsOf(doc.root, m)?.panels.includes(id) ? null : id));
 }
+
+/** Along the workspace's foot, of whichever chart is in use. */
+export const FOOT = '1';
+/** Where minimaps stand (workspace/Minimap), by this browser: the foot, or under each chart whose id is here. */
+const [minimaps, setMinimaps] = createSignal((readPref('minimap') ?? '').split(' ').filter((w) => w && w !== '0'));
+const keepMinimaps = (at: string[]): void => writePref('minimap', setMinimaps(at.slice(-40)).join(' ') || '0');
+/** Whether one stands there: at the foot, or under that chart. */
+export const minimapAt = (where: string): boolean => minimaps().includes(where);
+/** The charts here with one of their own. */
+export const minimapCharts = (): string[] => minimaps().filter((w) => doc.panels[w]);
+/** One put there or taken away. The foot's is of the chart in use, which would have two of the same with one of its own: it is there or under charts. */
+export const showMinimap = (where: string, on: boolean): void => {
+  const rest = minimaps().filter((w) => w !== where && w !== FOOT);
+  keepMinimaps(!on ? rest : where === FOOT ? [FOOT] : [...rest, where]);
+};
+/** How many days back it takes a chart, by this browser. */
+export const [minimapDays, setDays] = createSignal(miniDays(readJson('minimap-days')));
+export const setMinimapDays = (days: readonly unknown[]): void => writePref('minimap-days', JSON.stringify(setDays(miniDays(days))));
+/** Whether any is to be seen: under a chart since closed, or of another desktop, none is. */
+export const minimapOn = (): boolean => minimapAt(FOOT) || minimapCharts().length > 0;
+/** For a switch of them all: every one here taken away, or the foot's put there. */
+export const switchMinimap = (on = !minimapOn()): void => (on ? showMinimap(FOOT, true) : keepMinimaps(minimaps().filter((w) => w !== FOOT && !doc.panels[w])));
 
 /** Out of sight behind a maximized group. */
 export function behindMaximized(id: string): boolean {

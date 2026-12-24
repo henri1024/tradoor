@@ -2,6 +2,7 @@
 import type { SocketState } from './streams';
 import type { AlertStyle } from '../lib/api';
 import type { ViewKind } from '../lib/chart-view';
+import type { MiniDays } from '../lib/minimap-days';
 
 export type LiveStatus = 'off' | SocketState;
 
@@ -318,7 +319,8 @@ export interface Calls {
   /** Each bar's lower-timeframe bars, for a backtest to read which of its high and low came first; null where not read. */
   lowerBars: { args: { market: string; interval: string; barMs: number; times: number[] }; result: ({ time: Float64Array; open: Float64Array; high: Float64Array; low: Float64Array; close: Float64Array } | null)[] };
   /** Another market's closed bars at a timeframe, `bars` of them at most: the strategy tester's markets tab. */
-  marketBars: { args: { market: string; timeframe: string; bars: number }; result: Omit<ChartBars, 'market' | 'timeframe'> };
+  /** `all`: every bar there is, however far back it goes. */
+  marketBars: { args: { market: string; timeframe: string; bars: number; all?: boolean }; result: Omit<ChartBars, 'market' | 'timeframe'> };
   /** `?debug`: whether the worker hears the page — how many messages it has had, and the market a chart was last asked for. */
   ping: { args: { id: string }; result: { worker: string; up: number; got: number; slots: number; asked: string | null } };
 }
@@ -330,6 +332,13 @@ export type MagnetMode = 'off' | 'weak' | 'strong';
 
 /** `hold`: a finger kept still where it went down, timed by the page. */
 export type PointerKind = 'move' | 'down' | 'up' | 'leave' | 'dblclick' | 'hold';
+
+/**
+ * A chart as its minimap is told of it: the times at its left and right edges,
+ * the oldest it can be taken to, a replay's moment (0: none), whether this is
+ * the end of a move the minimap asked for, and the timeframe it is all of.
+ */
+export type MiniView = [from: number, to: number, reach: number, replay: number, done: boolean, timeframe: string];
 
 export type ToWorker =
   /** `feed`: the liquidation feed's layer, over the other two. `flat`: shapes on the 2D canvas even where WebGL2 is available (development only). */
@@ -388,6 +397,10 @@ export type ToWorker =
   | { t: 'range'; id: string; days: number | null }
   /** The bars from `from` to `to` (ms) fill the plot. */
   | { t: 'span'; id: string; from: number; to: number }
+  /** The chart a minimap (`strip`, its number) is of (null: none), told of on `port` as `MiniView` after each frame; the port comes once, and `gone` is its last. `url`: the engine's side of it (mini.ts); `days`: how far back it goes. */
+  | { t: 'mini'; strip: number; id: string | null; url: string; days: MiniDays; port?: MessagePort; gone?: true }
+  /** The minimap moved: the right edge to `to` at the zoom it is at, or, with `from`, those bars filling the plot. Older bars are read for it. */
+  | { t: 'go'; id: string; to: number; from?: number; url?: string }
   /** `shift`: held, so lines being drawn stay level. `ctrl` (or Cmd): a weak magnet while held. */
   | { t: 'pointer'; id: string; kind: PointerKind; x: number; y: number; button: number; shift?: boolean; ctrl?: boolean; touch?: boolean }
   /** `all`: Alt+Shift held, every chart takes the zoom. `pin`: Alt held, the zoom is about the pointer. */

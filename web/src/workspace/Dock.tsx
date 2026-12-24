@@ -14,11 +14,11 @@ import { pointerDrag } from '../lib/drag';
 import { tl } from '../lib/i18n';
 import { Icon, type IconName } from '../lib/icons';
 import { readPref, writePref } from '../lib/prefs';
-import { addDocked, DOCK_SIDES, dockedGroups, dockPanel, undock, type DockSide } from './dock';
+import { addDocked, DOCK_SIDES, dockedGroups, dockPanel, setDockRail, undock, type DockSide } from './dock';
 import './dock.css';
 import { panelTitle, TabsView } from './Layout';
 import { activate, findNode, newPanel, PANEL_TITLE, PANEL_TYPES, removePanel, tabsOf, type Panel, type PanelType, type TabsNode } from './model';
-import { doc, dockOpen, focusPanel, marketOf, onShow, setDockOpen, targetChart, timeframeOf, update } from './store';
+import { doc, dockOpen, focusPanel, marketOf, minimapOn, onShow, setDockOpen, switchMinimap, targetChart, timeframeOf, update } from './store';
 
 const ICONS: Record<PanelType, IconName> = { chart: 'candles', tpo: 'tpo', watchlist: 'star', screener: 'filter', values: 'indicators', liquidations: 'droplet', liqmap: 'flame', flow: 'sort', signals: 'flag', alerts: 'alarm', dom: 'vprofile', tape: 'menu', econ: 'calendar', trade: 'send', positions: 'layers' };
 /** What a panel's icon can be changed to. */
@@ -89,7 +89,9 @@ export function Dock() {
   };
   let host: HTMLElement | null = null;
   onMount(() => (host = strip.parentElement));
+  createEffect(() => setDockRail(flat() && groups().length > 0 ? strip : null));
   onCleanup(() => {
+    setDockRail(null);
     close();
     host?.style.removeProperty('--dock-room');
   });
@@ -265,6 +267,16 @@ export function Dock() {
                 </button>
               )}
             </For>
+            <hr />
+            <button
+              onClick={() => {
+                setAdding(null);
+                switchMinimap();
+              }}
+            >
+              <Icon name={minimapOn() ? 'check' : 'linechart'} size={13} />
+              <span>{tl('Minimap')}</span>
+            </button>
           </div>
         )}
       </Show>

@@ -1,4 +1,4 @@
-import { setSettingsSection, settingsSection, setSmoothZoom, smoothZoom } from '../app/ui';
+import { mobile, setSettingsSection, settingsSection, setSmoothZoom, smoothZoom } from '../app/ui';
 import { createSignal, For, type JSX, lazy, onCleanup, Show } from 'solid-js';
 import { api, type DiscordStatus, errorText, json, type PushStatus, type TelegramStatus } from '../lib/api';
 import { OWNER_PATTERN, ownerId, session, switchOwner } from '../lib/owner';
@@ -11,7 +11,8 @@ import { THEMES, themeOf, withTheme, type ThemePreset } from '../lib/themes';
 import { LayoutsMenu } from './LayoutsMenu';
 import { formatDateTime } from '../lib/timezone';
 import { historySettings, KEEP_MB, storeHistorySettings, type HistorySettings } from '../lib/history-settings';
-import { doc, resetWorkspace, setThemeValue, update } from '../workspace/store';
+import { MINI_LEAST, MINI_MOST } from '../lib/minimap-days';
+import { doc, minimapDays, minimapOn, resetWorkspace, setMinimapDays, setThemeValue, switchMinimap, update } from '../workspace/store';
 import { AccountCard, Brand, clock, localServer } from './Account';
 import { forgetRecorded, KEEP_DAYS, recorderSettings, setRecorderSettings } from '../lib/fp-recorder';
 import { usage } from '../lib/fp-store';
@@ -907,6 +908,44 @@ function ChartCard() {
         <Row label="Crosshair" tip="The crosshair's lines; the theme's colour unless you pick one">
           <input type="color" value={doc.theme.crosshair ?? '#7c847d'} onInput={(e) => setThemeValue('crosshair', e.currentTarget.value)} />
         </Row>
+        <Show when={!mobile()}>
+          <Row label="Minimap" tip="A strip along the bottom with the history of the chart in use: see where you are and jump to a date. The Minimap button under a chart gives that chart one of its own. On or off in this browser">
+            <label class="set-check">
+              <input type="checkbox" checked={minimapOn()} onChange={(e) => switchMinimap(e.currentTarget.checked)} />
+              <span>{minimapOn() ? tl('Shown') : tl('Off')}</span>
+            </label>
+          </Row>
+          <Show when={minimapOn()}>
+            <Row label="Minimap goes back" tip="How many days back the minimap can take a chart: up to 365 on 1m, 730 on 5m to 30m. Far back, the charts pause for a moment as each bar closes, and some exchanges give less. 1h and longer go back to the start">
+              <div class="set-inline set-days">
+                <For each={['1m', '5m–30m']}>
+                  {(tf, i) => (
+                    <>
+                      <span class="num">{tf}</span>
+                      <label class="field num">
+                        <span>
+                          <input
+                            type="number"
+                            aria-label={tf}
+                            min={MINI_LEAST}
+                            max={MINI_MOST[i()]}
+                            value={minimapDays()[i()]}
+                            onChange={(e) => {
+                              const v = e.currentTarget.value || null;
+                              setMinimapDays(i() ? [minimapDays()[0], v] : [v, minimapDays()[1]]);
+                              e.currentTarget.value = String(minimapDays()[i()]);
+                            }}
+                          />
+                        </span>
+                      </label>
+                    </>
+                  )}
+                </For>
+                <span class="dim">{tl('days')}</span>
+              </div>
+            </Row>
+          </Show>
+        </Show>
         <Row label="Username on pictures" tip="Chart pictures carry your @username in the line over the chart, in this browser">
           <label class="set-check">
             <input type="checkbox" disabled={!username()} checked={signsPictures() && !!username()} onChange={(e) => signPictures(e.currentTarget.checked)} />
