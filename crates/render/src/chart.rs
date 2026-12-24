@@ -1571,6 +1571,7 @@ impl Chart {
             1 => SessionPreset::London,
             2 => SessionPreset::Asia,
             3 => SessionPreset::Custom,
+            4 => SessionPreset::DailyUtc,
             _ => SessionPreset::NewYork,
         };
         let span = 16 * DAY;
@@ -1624,6 +1625,7 @@ impl Chart {
             let top = rows.iter().map(|r| r.0.min(r.1)).fold(f32::INFINITY, f32::min);
             let bottom = rows.iter().map(|r| r.0.max(r.1)).fold(f32::NEG_INFINITY, f32::max);
             let theme = &self.theme;
+            let volume = self.styles.color(&study.id, "volume", Color::rgba(0x7fb2ff99));
             let lines = [
                 (drawings::LineSpec::parse("1,#e6f5d3,1,solid"), pane.scale.y(p.poc_price) as f32, theme.study_up),
                 (drawings::LineSpec::parse("1,#7c847d,1,dashed"), pane.scale.y(p.vah) as f32, theme.text),
@@ -1634,8 +1636,8 @@ impl Chart {
                 va: p.va, show_delta: p.show_delta, coverage: p.coverage,
                 bars: true, width_share: study.params.get(4).copied().unwrap_or(30.0) as f32 / 100.0,
                 values: false, values_color: None, box_color: theme.background.with_alpha(0),
-                border_color: None, dashed_border: false, vol_color: theme.text.with_alpha(50),
-                va_vol_color: theme.text.with_alpha(110), delta_up: theme.study_up.with_alpha(120),
+                border_color: None, dashed_border: false, vol_color: volume.faded(128),
+                va_vol_color: volume, delta_up: theme.study_up.with_alpha(120),
                 delta_down: theme.study_down.with_alpha(120), va_delta_up: theme.study_up.with_alpha(205),
                 va_delta_down: theme.study_down.with_alpha(205), lines, header: Some(w.name),
             });
@@ -7590,6 +7592,32 @@ mod tests {
         assert!(cell.price_high > cell.price_low);
         assert!(end_x >= x, "the session window maps onto the chart");
         assert!(!cell.coverage.is_empty());
+    }
+
+    #[test]
+    fn session_profile_uses_the_total_volume_swatch() {
+        let mut c = chart();
+        c.set_studies("sessionprofile");
+        let now = candles(500).last().unwrap().open_time + HOUR;
+        assert!(painted(c.render(now), Color::rgba(0x7fb2ff99)) > 0);
+        c.set_styles("sessionprofile:0:0:0:70:30/volume=#9b47ce80,,");
+        let frame = c.render(now);
+        assert!(painted(frame, Color::rgba(0x9b47ce80)) > 0);
+        assert!(painted(frame, Color::rgba(0x9b47ce40)) > 0);
+    }
+
+    #[test]
+    fn daily_session_profile_rolls_at_utc_midnight() {
+        use tradoor_core::time::parse_iso;
+        let mut c = chart();
+        c.set_studies("sessionprofile:4:0:0:70:30");
+        let study = c.studies.first().unwrap().clone();
+        assert_eq!(study.label, "Session V+D · Daily (UTC)");
+        let midnight = parse_iso("2026-03-08").unwrap();
+        let before = c.session_windows_for(&study, midnight - 1);
+        assert_eq!((before.last().unwrap().start, before.last().unwrap().end), (midnight - DAY, midnight));
+        let after = c.session_windows_for(&study, midnight);
+        assert_eq!((after.last().unwrap().start, after.last().unwrap().end, after.last().unwrap().name), (midnight, midnight + DAY, "Daily (UTC)"));
     }
 
     #[test]

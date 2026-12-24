@@ -190,6 +190,7 @@ pub enum SessionPreset {
     NewYork,
     Intraday,
     Custom,
+    DailyUtc,
 }
 
 /// A custom session in minutes past midnight UTC; `end <= start` crosses midnight.
@@ -239,6 +240,7 @@ pub fn session_windows(preset: SessionPreset, custom: &[CustomSession], from: i6
                     push(s.start, end, "Custom", slot);
                 }
             }
+            SessionPreset::DailyUtc => push(0, 24 * 60, "Daily (UTC)", 0),
         }
         day += DAY;
     }
