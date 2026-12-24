@@ -16,9 +16,16 @@ export function ours(venue: Venue, cloid: string | undefined): boolean {
     case 'hyperliquid':
       return cloid.toLowerCase().startsWith('0x7d0a');
     case 'bitget':
+    case 'bybit':
+    case 'okx':
+    case 'bingx':
+    case 'bitunix':
       return cloid.startsWith('td');
     case 'gate':
       return cloid.startsWith('t-td');
+    case 'binance':
+      // Binance's partner code, when there is one, comes before tradoor's mark.
+      return /^(x-.+)?td/.test(cloid);
     // Training's are paper: never counted as trading.
     case 'paper':
       return false;

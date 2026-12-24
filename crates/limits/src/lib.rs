@@ -103,9 +103,9 @@ pub fn bucket(host: &str) -> Option<Bucket> {
         "dapi.binance.com" => BinanceCoin,
         "fapi.asterdex.com" | "sapi.asterdex.com" => Aster,
         "api.bybit.com" => Bybit,
-        "www.okx.com" => Okx,
+        "www.okx.com" | "openapi.okx.com" => Okx,
         "api.bitget.com" => Bitget,
-        "open-api.bingx.com" | "bingx.com" => Bingx,
+        "open-api.bingx.com" | "open-api-vst.bingx.com" | "bingx.com" => Bingx,
         "api.hyperliquid.xyz" => Hyperliquid,
         "api.kraken.com" => KrakenSpot,
         "futures.kraken.com" => KrakenFutures,
@@ -233,6 +233,10 @@ pub fn weight(bucket: Bucket, path: &str, query: &str, body: &[u8]) -> f64 {
             "price" | "bookTicker" if !has("symbol") => 5.0,
             "premiumIndex" if !has("symbol") => 10.0,
             "aggTrades" | "trades" => 20.0,
+            // An account's own, carried for the order system.
+            "openOrders" | "openAlgoOrders" if !has("symbol") => 40.0,
+            "income" => 30.0,
+            "account" | "positionRisk" | "symbolConfig" | "accountConfig" | "allOrders" | "userTrades" => 5.0,
             _ => 1.0,
         },
         Bucket::BinanceSpot => match path.rsplit('/').next().unwrap_or("") {

@@ -18,6 +18,7 @@ import * as keys from './keystore';
 import { isSpot, type AccountRef, type Activity, type FromWorker, type Network, type ToWorker, type Venue } from './protocol';
 import { fromHex, loadSigner, toHex, type Signer } from './signer';
 import type { Conn, Env, Hub } from './venues/common';
+import { keyPair } from './venues/rest';
 import { moduleOf } from './venues/index';
 import { PAPER_REF } from './venues/paper';
 import type { LighterHub } from './venues/lighter';
@@ -80,15 +81,21 @@ async function touch() {
 let activityId = 0;
 const env: Env = {
   say,
-  async secret(account) {
+  async secret(account, quiet) {
     const s = await keys.readSecret(account);
-    void touch();
+    if (!quiet) void touch();
     return s;
   },
   activity(account, what) {
     const id = ++activityId;
     const t0 = performance.now();
     return (state, detail, late) => say({ t: 'activity', activity: { id, account, at: Date.now(), what, state, detail, ms: Math.round(performance.now() - t0), ...(late ? { late } : {}) } satisfies Activity });
+  },
+  async expires(account, until) {
+    const a = (await keys.listAccounts()).find((x) => x.id === account);
+    if (!a || a.validUntil === until) return;
+    await keys.saveAccount({ ...a, validUntil: until });
+    await sayAccounts();
   },
   auth: () => auth,
 };
@@ -157,6 +164,9 @@ async function sayAccounts() {
 async function sameAs(ref: Omit<AccountRef, 'id' | 'created'>): Promise<AccountRef | undefined> {
   return (await keys.listAccounts()).find((a) => a.venue === ref.venue && a.network === ref.network && a.owner === ref.owner && (a.accountIndex ?? null) === (ref.accountIndex ?? null));
 }
+
+/** The private half of a key pair made here, held until its API key comes back from the exchange; never sent out of this worker. */
+let pair = '';
 
 async function keep(ref: Omit<AccountRef, 'id' | 'created'>, secret?: Uint8Array): Promise<string | null> {
   if (held) return "tradoor's server is not answering yet, so the account cannot be kept: try again in a moment";
@@ -422,7 +432,24 @@ async function handle(m: ToWorker): Promise<{ error: string | null; data?: unkno
       return { error: await hlApprove(m) };
     case 'importKey':
       return { error: m.venue === 'hyperliquid' ? await hlImport(m.network, m.owner.toLowerCase(), m.label, m.key) : await lighterImport(m.network, m.owner.toLowerCase(), m.label, m.key, m.accountIndex, m.apiKeyIndex ?? 128) };
+    case 'keyPair': {
+      const made = await keyPair().catch(() => null);
+      if (!made) return { error: 'This browser cannot make a key pair: use a secret key instead' };
+      pair = made.secret;
+      return { error: null, data: made.shared };
+    }
     case 'apiKey':
+      if (m.venue === 'binance') {
+        const secret = m.secret.trim() || pair;
+        if (!secret) return { error: 'Make the key pair again: it is kept only until this page is reloaded' };
+        const no = await (await import('./venues/binance')).binanceImport(m.network, m.label, m.apiKey, secret, keep, env);
+        if (!no) pair = '';
+        return { error: no };
+      }
+      if (m.venue === 'bybit') return { error: await (await import('./venues/bybit')).bybitImport(m.network, m.label, m.apiKey, m.secret, keep, env) };
+      if (m.venue === 'okx') return { error: await (await import('./venues/okx')).okxImport(m.network, m.label, m.apiKey, m.secret, m.passphrase, keep, env) };
+      if (m.venue === 'bingx') return { error: await (await import('./venues/bingx')).bingxImport(m.network, m.label, m.apiKey, m.secret, keep, env) };
+      if (m.venue === 'bitunix') return { error: await (await import('./venues/bitunix')).bitunixImport(m.network, m.label, m.apiKey, m.secret, keep, env) };
       if (m.venue === 'bitget') return { error: await (await import('./venues/bitget')).bitgetImport(m.network, m.label, m.apiKey, m.secret, m.passphrase, keep, env.auth) };
       if (m.venue === 'gate') return { error: await (await import('./venues/gate')).gateImport(m.network, m.label, m.apiKey, m.secret, keep) };
       return { error: 'This exchange connects with a wallet' };

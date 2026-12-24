@@ -7,7 +7,7 @@
  * key, or none when it is only watched. They are named by an id of tradoor's
  * own, never by their key.
  */
-export type Venue = 'hyperliquid' | 'lighter' | 'bitget' | 'gate' | 'paper';
+export type Venue = 'hyperliquid' | 'lighter' | 'bitget' | 'gate' | 'binance' | 'bybit' | 'okx' | 'bingx' | 'bitunix' | 'paper';
 export type Network = 'mainnet' | 'testnet';
 export type Mode = 'trade' | 'watch';
 export type Tif = 'Gtc' | 'Alo' | 'Ioc';
@@ -24,6 +24,8 @@ export interface VenueInfo {
   chart: string;
   /** The charts' venue of its spot markets, where tradoor trades those too: `bitget-spot`. */
   spot?: string;
+  /** Its test network has no spot, perpetuals alone. */
+  spotLive?: boolean;
   /** Its spot coins are a wallet of their own, beside the account's value and not in it. */
   spotApart?: boolean;
   networks: readonly Network[];
@@ -31,8 +33,12 @@ export interface VenueInfo {
   test: string;
   /** `none`: no account to add, tradoor's own (training). */
   connect: 'wallet' | 'apiKey' | 'none';
-  /** An API key that comes with a passphrase of the account's choosing (Bitget's). */
+  /** An API key that comes with a passphrase of the account's choosing (Bitget's, OKX's). */
   passphrase?: boolean;
+  /** It takes signed requests straight from a page: tradoor's server carries them only where a network blocks the exchange. */
+  direct?: boolean;
+  /** A key may be a pair made here, its private half never shown: what Binance lets trade from any address. */
+  keyPair?: boolean;
   /** The base tier's fees, as fractions of an order's worth: what a P&L to come is shown after. */
   fee: { maker: number; taker: number };
   /** Pretend money (training): no cap on what one order is worth; the price band and slippage still hold. */
@@ -45,6 +51,12 @@ export const VENUE_INFO: Record<Venue, VenueInfo> = {
   lighter: { name: 'Lighter', chart: 'lighter-perp', networks: ['mainnet', 'testnet'], test: 'Testnet', connect: 'wallet', fee: { maker: 0, taker: 0 } },
   bitget: { name: 'Bitget', chart: 'bitget-perp', spot: 'bitget-spot', networks: ['mainnet'], test: 'Demo', connect: 'apiKey', passphrase: true, fee: { maker: 0.0002, taker: 0.0006 } },
   gate: { name: 'Gate', chart: 'gate-perp', spot: 'gate-spot', spotApart: true, networks: ['mainnet'], test: 'Testnet', connect: 'apiKey', fee: { maker: 0.0002, taker: 0.0005 } },
+  binance: { name: 'Binance', chart: 'binance-perp', spot: 'binance-spot', spotApart: true, networks: ['mainnet'], test: 'Demo', connect: 'apiKey', direct: true, keyPair: true, fee: { maker: 0.0002, taker: 0.0005 } },
+  bybit: { name: 'Bybit', chart: 'bybit-perp', spot: 'bybit-spot', networks: ['mainnet'], test: 'Testnet', connect: 'apiKey', direct: true, fee: { maker: 0.0002, taker: 0.00055 } },
+  okx: { name: 'OKX', chart: 'okx-perp', spot: 'okx-spot', networks: ['mainnet'], test: 'Demo', connect: 'apiKey', passphrase: true, direct: true, fee: { maker: 0.0002, taker: 0.0005 } },
+  bingx: { name: 'BingX', chart: 'bingx-perp', spot: 'bingx-spot', spotLive: true, spotApart: true, networks: ['mainnet', 'testnet'], test: 'Demo', connect: 'apiKey', fee: { maker: 0.0002, taker: 0.0005 } },
+  // Its spot API takes no order that fills at once or not at all, and tells no page of its fills: perpetuals alone.
+  bitunix: { name: 'Bitunix', chart: 'bitunix-perp', networks: ['mainnet'], test: 'Testnet', connect: 'apiKey', fee: { maker: 0.0002, taker: 0.0006 } },
   // Training: paper trading on Binance's prices, the account kept by tradoor's server (venues/paper.ts).
   paper: { name: 'Training', chart: 'binance-perp', networks: ['testnet'], test: 'Training', connect: 'none', fee: { maker: 0.0002, taker: 0.0005 }, uncapped: true },
 };
@@ -53,8 +65,10 @@ export const VENUE_INFO: Record<Venue, VenueInfo> = {
 export const ADDABLE = (Object.keys(VENUE_INFO) as Venue[]).filter((v) => VENUE_INFO[v].connect !== 'none');
 /** The exchanges open to every account; the others are the admin's alone for now (the server's `OPEN_EXCHANGES`). */
 export const OPEN_VENUES: readonly Venue[] = ['bitget'];
-/** The exchanges an account may be added on here: all of them, or the open ones. */
-export const addable = (every: boolean): Venue[] => ADDABLE.filter((v) => every || OPEN_VENUES.includes(v));
+/** Those still being tried out: the admin's on tradoor's own site, and nobody else's, a self-run server's owner included (the server's `TRIED_EXCHANGES`). */
+export const TRIED_VENUES: readonly Venue[] = ['binance', 'bybit', 'okx', 'bingx', 'bitunix'];
+/** The exchanges an account may be added on here: the open ones, with `every` the others too, and with `trying` those being tried out. */
+export const addable = (every: boolean, trying: boolean): Venue[] => ADDABLE.filter((v) => (TRIED_VENUES.includes(v) ? trying : every || OPEN_VENUES.includes(v)));
 
 export const VENUE_LIST = Object.keys(VENUE_INFO) as Venue[];
 
@@ -63,6 +77,9 @@ export const PAPER_ID = 'paper';
 export const VENUE_NAME = Object.fromEntries(VENUE_LIST.map((v) => [v, VENUE_INFO[v].name])) as Record<Venue, string>;
 /** A network in words for a venue: Testnet, Demo, or nothing for the real one. */
 export const netName = (venue: Venue, network: Network): string => (network === 'testnet' ? VENUE_INFO[venue].test : '');
+
+/** The charts' venue of the spot markets an account trades beside its perpetuals; undefined where it has perpetuals alone. */
+export const spotOn = (a: Pick<AccountRef, 'venue' | 'network'>): string | undefined => (a.network === 'testnet' && VENUE_INFO[a.venue].spotLive ? undefined : VENUE_INFO[a.venue].spot);
 
 /** An account as tradoor keeps it: everything but its key. */
 export interface AccountRef {
@@ -381,6 +398,8 @@ export type ToWorker =
   | { t: 'approveAgent'; id: number; network: Network; owner: string; label: string; agent: string; action: unknown; nonce: number; signature: { r: string; s: string; v: number } }
   | { t: 'importKey'; id: number; venue: Venue; network: Network; owner: string; label: string; key: string; accountIndex?: number; apiKeyIndex?: number }
   /** An exchange's own API key, its secret and passphrase: kept once the exchange takes a login signed with it. */
+  /** A key pair made and its private half held for the `apiKey` that follows with no secret; the answer is the public half. */
+  | { t: 'keyPair'; id: number }
   | { t: 'apiKey'; id: number; venue: Venue; network: Network; label: string; apiKey: string; secret: string; passphrase: string }
   | { t: 'lighterKey'; id: number; network: Network; owner: string; accountIndex: number; apiKeyIndex: number }
   | { t: 'lighterRegister'; id: number; network: Network; owner: string; label: string; accountIndex: number; apiKeyIndex: number; l1Sig: string }

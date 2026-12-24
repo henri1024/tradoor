@@ -1,5 +1,5 @@
 /**
- * A position at the price now. Bitget and Gate push a position only when it
+ * A position at the price now. The exchanges push a position only when it
  * changes, so its PnL, return and value stood at the last push while the
  * price moved; each tick of their tickers works them out again here.
  */

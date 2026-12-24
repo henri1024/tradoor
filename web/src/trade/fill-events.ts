@@ -89,8 +89,8 @@ export function fillEvents(seen: Seen, prev: AccountState | undefined, next: Acc
 }
 
 /**
- * The take profit or stop a fill came from, where the exchange gives the order it fired another id (Bitget's
- * and Gate's, whose TP / SL are orders of their own): one of the coin's, on the fill's side, whose trigger the
+ * The take profit or stop a fill came from, where the exchange gives the order it fired another id (Bitget's,
+ * Gate's, Binance's and OKX's, whose TP / SL are orders of their own): one of the coin's, on the fill's side, whose trigger the
  * fill's price reached. A close by hand fills between the two, short of both.
  */
 export function firedBy(exits: Map<number, Exit>, f: Fill): Exit | undefined {

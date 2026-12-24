@@ -165,7 +165,7 @@ export function PnlCard(props: { shot: Shot; onClose: () => void }) {
     const img = new Image();
     img.onload = () => setLogo(img);
     img.src = '/logo.svg';
-    // Trade venues are named as the exchanges are: hyperliquid, lighter, bitget, gate.
+    // Trade venues are named as the exchanges are: hyperliquid, bybit, okx.
     void import('../lib/exchange-marks').then((m) => setMark((m.MARKS as Record<string, (typeof m.MARKS)[keyof typeof m.MARKS]>)[props.shot.venue] ?? null));
   });
   createEffect(() => draw(canvas, props.shot, money(), prices(), logo(), mark()));

@@ -9,10 +9,13 @@ import type { AccountRef, AccountState, Books, Fill, FromWorker, FundingPay, Gua
 /** What the worker gives a venue. */
 export interface Env {
   say(m: FromWorker): void;
-  /** An account's key for one use, wiped by the caller; throws `locked` while the keys are locked. */
-  secret(account: string): Promise<Uint8Array | null>;
+  /** An account's key for one use, wiped by the caller; throws `locked` while the keys are locked. `quiet`: for a
+   *  read tradoor makes by itself, which does not count as using them, so the auto-lock still comes. */
+  secret(account: string, quiet?: boolean): Promise<Uint8Array | null>;
   /** Notes an order on its way: called again with how it went. `late`: the exchange undid it after taking it, so the page says so aloud. */
   activity(account: string, what: string): (state: 'sent' | 'ok' | 'refused', detail: string, late?: boolean) => void;
+  /** The day the exchange stops taking an account's key, where it moved: a key can be renewed there and stay the same. */
+  expires?(account: string, until: number): void;
   /** The headers tradoor's server knows this browser by: for the relay to an exchange's private REST API. */
   auth(): Record<string, string>;
 }

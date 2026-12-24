@@ -622,6 +622,8 @@ export interface AccountStatus {
   local?: { password: boolean } | null;
   /** Whether the order system is open to this account: for now the admin's alone. */
   trader?: boolean;
+  /** Those still being tried out, too: the admin's on tradoor's own site. */
+  trying?: boolean;
   /** The account and how many browsers are signed in to it. */
   account: {
     name: string | null;

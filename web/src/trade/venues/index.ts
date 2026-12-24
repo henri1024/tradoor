@@ -39,6 +39,26 @@ const LOADERS: Record<Venue, () => Promise<VenueModule>> = {
     const { GateConn, GateHub } = await import('./gate');
     return { hub: (n, env) => new GateHub(n, env), conn: (ref, hub) => new GateConn(ref, hub as InstanceType<typeof GateHub>) };
   },
+  binance: async () => {
+    const { BinanceConn, BinanceHub } = await import('./binance');
+    return { hub: (n, env) => new BinanceHub(n, env), conn: (ref, hub) => new BinanceConn(ref, hub as InstanceType<typeof BinanceHub>) };
+  },
+  bybit: async () => {
+    const { BybitConn, BybitHub } = await import('./bybit');
+    return { hub: (n, env) => new BybitHub(n, env), conn: (ref, hub) => new BybitConn(ref, hub as InstanceType<typeof BybitHub>) };
+  },
+  okx: async () => {
+    const { OkxConn, OkxHub } = await import('./okx');
+    return { hub: (n, env) => new OkxHub(n, env), conn: (ref, hub) => new OkxConn(ref, hub as InstanceType<typeof OkxHub>) };
+  },
+  bingx: async () => {
+    const { BingxConn, BingxHub } = await import('./bingx');
+    return { hub: (n, env) => new BingxHub(n, env), conn: (ref, hub) => new BingxConn(ref, hub as InstanceType<typeof BingxHub>) };
+  },
+  bitunix: async () => {
+    const { BitunixConn, BitunixHub } = await import('./bitunix');
+    return { hub: (n, env) => new BitunixHub(n, env), conn: (ref, hub) => new BitunixConn(ref, hub as InstanceType<typeof BitunixHub>) };
+  },
   paper: async () => {
     const { PaperConn, PaperHub } = await import('./paper');
     return { hub: (n, env) => new PaperHub(n, env), conn: (ref, hub) => new PaperConn(ref, hub as InstanceType<typeof PaperHub>) };

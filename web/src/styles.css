@@ -536,10 +536,10 @@ input.box:focus { border-color: var(--primary); outline: 0; }
   /* The tabs on top, the section under them as wide as the screen and never wider: it scrolls down, not across. */
   .set { display: flex; flex-direction: column; }
   .set-body { flex: 1; min-width: 0; overflow-x: hidden; }
-  .set-nav { flex: none; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 0; padding: 0; border-right: 0; border-bottom: 1px solid var(--border); }
+  .set-nav { flex: none; display: grid; grid-template-columns: repeat(auto-fit, minmax(82px, 1fr)); gap: 0; padding: 0; border-right: 0; border-bottom: 1px solid var(--border); }
   .set-nav button:has(.short) .full { display: none; }
   .set-nav button .short { display: inline; }
-  .set-nav button span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.35; text-box: normal; }
+  .set-nav button span { max-width: 100%; overflow-wrap: anywhere; line-height: 1.35; text-box: normal; }
   .notify-row { flex-wrap: wrap; gap: 6px 10px; padding-left: 0; }
   .notify-row .who { flex-basis: 100%; }
   .notify-row .since { flex: 1; }

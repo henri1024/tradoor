@@ -18,7 +18,7 @@ use crate::api::{owner, ApiError, ApiResult, AppState};
 use crate::liquidations::DAY_MS;
 use crate::presence::refused;
 
-const VENUES: [&str; 4] = ["hyperliquid", "lighter", "bitget", "gate"];
+const VENUES: [&str; 9] = ["hyperliquid", "lighter", "bitget", "gate", "binance", "bybit", "okx", "bingx", "bitunix"];
 /// Real money alone: testnets and demo accounts are not counted.
 const NETWORKS: [&str; 1] = ["mainnet"];
 const MAX_ACCOUNTS: usize = 50;
@@ -281,10 +281,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_four_exchanges_on_real_money() {
-        assert_eq!(place("gate", "mainnet").ok(), Some(true));
+    fn only_the_exchanges_orders_go_to_on_real_money() {
+        for v in VENUES {
+            assert_eq!(place(v, "mainnet").ok(), Some(true), "{v}");
+        }
         assert_eq!(place("gate", "testnet").ok(), Some(false), "passed over, not refused");
-        assert!(place("binance", "mainnet").is_err());
+        assert!(place("kraken", "mainnet").is_err());
     }
 
     #[test]

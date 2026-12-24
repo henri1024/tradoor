@@ -17,7 +17,7 @@ import { UNANSWERED } from './Opening';
 import { Group, Line } from './rows';
 import { Switch } from '../components/controls';
 import { addable, VENUE_LIST, VENUE_NAME, type Venue } from './protocol';
-import { everyExchange } from './present';
+import { everyExchange, trying } from './present';
 import { session } from '../lib/owner';
 import { setSettingsSection } from '../app/ui';
 import { tl, tlf } from '../lib/i18n';
@@ -40,6 +40,11 @@ const ABOUT: Record<Venue, string> = {
   lighter: 'An API key on your Lighter account, made here. Orders only, never a withdrawal.',
   bitget: 'An API key made on Bitget, with trading on and withdrawals off. Live only.',
   gate: 'An API key made on Gate, with perpetual futures trading on and withdrawals off. Live only.',
+  binance: 'An API key made on Binance, with futures trading on and withdrawals off. Live only.',
+  bybit: 'An API key made on Bybit, with trading on and withdrawals off. Live only.',
+  okx: 'An API key made on OKX, with trading on and withdrawals off. Live only.',
+  bingx: 'An API key made on BingX, with perpetual futures trading on and withdrawals off. Live or demo.',
+  bitunix: 'An API key made on Bitunix, with futures trading on and withdrawals off. Perpetuals only, live only.',
   paper: 'Training: paper money on Binance prices, kept by tradoor.',
 };
 
@@ -90,7 +95,7 @@ export default function TradingSettings() {
                 title="Accounts"
                 aside={
                   <button class="dbtn primary om-add-acc" onClick={() => setAdding('pick')}>
-                    + {tl('Add account')}
+                    <span>+ {tl('Add account')}</span>
                   </button>
                 }
               >
@@ -99,7 +104,7 @@ export default function TradingSettings() {
                 </Show>
                 <Show
                   when={trade.accounts().length || !trade.ready()}
-                  fallback={<Line title="No trading account yet" desc={everyExchange() ? 'Add one to trade from a Trade panel: Hyperliquid and Lighter by your wallet, Bitget and Gate by an API key.' : 'Add one to trade from a Trade panel: Bitget by an API key. Or learn the order system in Training first, on paper money.'} />}
+                  fallback={<Line title="No trading account yet" desc={everyExchange() ? 'Add one to trade from a Trade panel: Hyperliquid and Lighter by your wallet, the others by an API key.' : 'Add one to trade from a Trade panel: Bitget by an API key. Or learn the order system in Training first, on paper money.'} />}
                 >
                   <For each={trade.accounts()}>{(a) => <AccountRow a={a} />}</For>
                 </Show>
@@ -114,7 +119,7 @@ export default function TradingSettings() {
                 <div class="om-step">
                   <h3>{tl('Which exchange?')}</h3>
                   <div class="om-venues">
-                    <For each={addable(everyExchange())}>
+                    <For each={addable(everyExchange(), trying())}>
                       {(v) => (
                         <button class="om-venue" onClick={() => (session() || import.meta.env.DEV ? setAdding(v) : setSettingsSection('account'))}>
                           <VenueLogo venue={v} size={30} />

@@ -222,6 +222,8 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
         "local": state.local.as_ref().map(|l| json!({ "password": l.has_password() })),
         // Every exchange of the order system is the admin's alone for now; the page offers the others Bitget alone.
         "trader": account.is_some() && admin,
+        // Those still being tried out: the admin's on this site, not the owner's of a server run elsewhere.
+        "trying": account.is_some() && admin && state.local.is_none(),
         // Whose trading keys this browser may open: the account's, never the
         // browser's own id (which alone opens its drawings), one-way.
         "holder": account.map(|_| trade_holder(&owner)),

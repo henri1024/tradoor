@@ -18,4 +18,15 @@ export const PARTNER = {
   /** Bitget's "Channel API Code": the `X-CHANNEL-API-CODE` header on REST, `apiCode` on WebSocket orders. */
   bitget: ((import.meta as { env?: Record<string, string | undefined> }).env?.VITE_BITGET_API_CODE) || 'b59zu',
   gate: ((import.meta as { env?: Record<string, string | undefined> }).env?.VITE_GATE_CHANNEL_ID) || 'tradoortradoor',
+  /** Binance's API link id, `x-{code}` before an order's own id; one for futures, one for spot. None yet. */
+  binance: '',
+  binanceSpot: '',
+  /** Bybit's partner code: the `Referer` header on REST and on WebSocket orders. None yet. */
+  bybit: '',
+  /** OKX's code: `tag` on every order. None yet. */
+  okx: '',
+  /** BingX's: the `X-SOURCE-KEY` header on REST. None yet. */
+  bingx: '',
+  /** Bitunix has no code for an order. */
+  bitunix: '',
 } as const;

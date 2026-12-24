@@ -391,6 +391,10 @@ fn admin_by(local: bool, username: Option<&str>, via: Option<&str>) -> bool {
 /// The exchanges of the order system open to every signed-in account; the
 /// others are the admin's alone for now.
 pub const OPEN_EXCHANGES: [&str; 1] = ["bitget"];
+/// The exchanges still being tried out: the admin's on tradoor's own site and
+/// nobody else's, not the owner's of a server run elsewhere (local mode), who
+/// has every other. The page's `TRIED_VENUES`.
+pub const TRIED_EXCHANGES: [&str; 5] = ["binance", "bybit", "okx", "bingx", "bitunix"];
 
 /// The signed-in account this request is a live session of, if any.
 pub fn signed_in(state: &AppState, headers: &HeaderMap) -> Option<String> {
@@ -401,13 +405,18 @@ pub fn signed_in(state: &AppState, headers: &HeaderMap) -> Option<String> {
 
 /// Whether this request may use the order system: on `exchange`, or with
 /// `None`, its parts every exchange shares (the journal's sync, counts,
-/// notes to oneself). Any signed-in account on an open exchange; the admin on all.
+/// notes to oneself). Any signed-in account on an open exchange; the admin on all;
+/// local mode's owner on all but those still being tried out.
 pub async fn may_trade(state: &AppState, headers: &HeaderMap, exchange: Option<&str>) -> bool {
     if state.local.is_some() {
-        return true;
+        return !tried(exchange);
     }
     let open = exchange.is_none_or(|x| OPEN_EXCHANGES.contains(&x));
     (open && signed_in(state, headers).is_some()) || admin_session(state, headers).await
+}
+
+fn tried(exchange: Option<&str>) -> bool {
+    exchange.is_some_and(|x| TRIED_EXCHANGES.contains(&x))
 }
 
 /// Whether this request comes from a live Telegram session of the admin
@@ -625,6 +634,24 @@ mod tests {
         assert!(!admin_by(false, Some("rsalianto_"), Some("telegram")));
         assert!(!admin_by(false, None, Some("telegram")));
         assert!(admin_by(true, None, None), "local mode's one account");
+    }
+
+    #[test]
+    fn an_exchange_being_tried_out_is_not_open_and_no_other_is_held_back() {
+        assert!(TRIED_EXCHANGES.iter().all(|x| tried(Some(x)) && !OPEN_EXCHANGES.contains(x)));
+        assert!(!["bitget", "gate"].iter().any(|x| tried(Some(x))));
+        assert!(!tried(None), "what every exchange shares");
+    }
+
+    #[test]
+    fn the_page_offers_what_the_server_takes() {
+        let page = include_str!("../../../web/src/trade/protocol.ts");
+        let listed = |name: &str| -> Vec<&str> {
+            let list = page.split(&format!("export const {name}: readonly Venue[] = [")).nth(1).unwrap().split(']').next().unwrap();
+            list.split(',').map(|v| v.trim().trim_matches('\'')).collect()
+        };
+        assert_eq!(listed("OPEN_VENUES"), OPEN_EXCHANGES);
+        assert_eq!(listed("TRIED_VENUES"), TRIED_EXCHANGES);
     }
 
     fn presence(key: Option<&str>) -> Presence {

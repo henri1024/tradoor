@@ -29,15 +29,18 @@ use crate::dns::Doh;
 /// REST calls a chart makes, by host and exact path — or by a prefix ending
 /// in `/`, where the market is part of the path (Kraken Futures' charts).
 /// Hyperliquid's are POSTs and are not relayed.
-const REST: [(&str, &[&str]); 30] = [
+const REST: [(&str, &[&str]); 32] = [
     // `depth`: the order book a DOM lays the stream's changes over. `fundingRate` and the
     // others' funding histories: what a backtest pays on a perpetual.
-    ("api.binance.com", &["/api/v3/klines", "/api/v3/ping", "/api/v3/depth"]),
+    // `exchangeInfo`, `ticker/bookTicker`, `time`, and the like below: the order system's markets, best prices and clock.
+    ("api.binance.com", &["/api/v3/klines", "/api/v3/ping", "/api/v3/depth", "/api/v3/exchangeInfo", "/api/v3/ticker/bookTicker"]),
     ("data-api.binance.vision", &["/api/v3/klines", "/api/v3/ping", "/api/v3/depth"]),
-    ("fapi.binance.com", &["/fapi/v1/klines", "/fapi/v1/ping", "/fapi/v1/depth", "/fapi/v1/fundingRate"]),
-    ("api.bybit.com", &["/v5/market/kline", "/v5/market/time", "/v5/market/funding/history"]),
+    ("fapi.binance.com", &["/fapi/v1/klines", "/fapi/v1/ping", "/fapi/v1/depth", "/fapi/v1/fundingRate", "/fapi/v1/exchangeInfo", "/fapi/v1/ticker/bookTicker", "/fapi/v1/time"]),
+    ("api.bybit.com", &["/v5/market/kline", "/v5/market/time", "/v5/market/funding/history", "/v5/market/instruments-info", "/v5/market/tickers"]),
     // `instruments`: the coins in a swap contract, which its sizes count.
     ("www.okx.com", &["/api/v5/market/candles", "/api/v5/market/history-candles", "/api/v5/public/instruments", "/api/v5/public/funding-rate-history"]),
+    // OKX's address for its API: the order system's.
+    ("openapi.okx.com", &["/api/v5/market/candles", "/api/v5/market/ticker", "/api/v5/public/instruments", "/api/v5/public/time"]),
     // The v3 three: the order system's markets, bars and ticker on Bitget's unified account.
     ("api.bitget.com", &["/api/v2/spot/market/candles", "/api/v2/spot/market/history-candles", "/api/v2/mix/market/candles", "/api/v2/mix/market/history-candles", "/api/v2/mix/market/history-fund-rate", "/api/v3/market/instruments", "/api/v3/market/candles", "/api/v3/market/tickers"]),
     ("api.kraken.com", &["/0/public/OHLC"]),
@@ -55,12 +58,21 @@ const REST: [(&str, &[&str]); 30] = [
     ("www.deribit.com", &["/api/v2/public/get_tradingview_chart_data"]),
     ("api.exchange.coinbase.com", &["/products/"]),
     ("www.bitstamp.net", &["/api/v2/ohlc/"]),
-    // Refuses any request a page makes: a BingX chart's bars, and a backtest's funding, come through here.
-    ("open-api.bingx.com", &["/openApi/swap/v3/quote/klines", "/openApi/spot/v2/market/kline", "/openApi/swap/v2/quote/fundingRate"]),
+    // Refuses any request a page makes: a BingX chart's bars, and a backtest's funding, come through here. The rest is
+    // the order system's: its markets, best prices, funding and clock, on the real exchange and its demo.
+    (
+        "open-api.bingx.com",
+        &[
+            "/openApi/swap/v3/quote/klines", "/openApi/spot/v2/market/kline", "/openApi/swap/v2/quote/fundingRate", "/openApi/swap/v2/quote/contracts", "/openApi/swap/v2/quote/bookTicker",
+            "/openApi/swap/v2/quote/premiumIndex", "/openApi/swap/v2/server/time", "/openApi/spot/v1/common/symbols", "/openApi/spot/v1/ticker/bookTicker", "/openApi/spot/v2/ticker/price",
+        ],
+    ),
+    ("open-api-vst.bingx.com", &["/openApi/swap/v3/quote/klines", "/openApi/swap/v2/quote/contracts", "/openApi/swap/v2/quote/bookTicker", "/openApi/swap/v2/server/time"]),
     // `instruments`: the coins in a contract, which a tape and a DOM scale sizes by.
     ("openapi.blofin.com", &["/api/v1/market/candles", "/api/v1/market/instruments", "/api/v1/market/funding-rate-history"]),
-    // Answers no page: a Bitunix chart's bars, and a backtest's funding, come through here.
-    ("fapi.bitunix.com", &["/api/v1/futures/market/kline", "/api/v1/futures/market/get_funding_rate_history"]),
+    // Answers no page: a Bitunix chart's bars, and a backtest's funding, come through here, and what the order system
+    // needs of its markets.
+    ("fapi.bitunix.com", &["/api/v1/futures/market/kline", "/api/v1/futures/market/get_funding_rate_history", "/api/v1/futures/market/trading_pairs", "/api/v1/futures/market/tickers", "/api/v1/futures/market/depth", "/api/v1/futures/market/funding_rate"]),
     ("api.upbit.com", &["/v1/candles/"]),
     ("api.bithumb.com", &["/v1/candles/"]),
     // Neither answers a page. `contracts/`: the coins in one, which its sizes count.
@@ -259,7 +271,7 @@ async fn forward(state: &AppState, address: Option<String>, url: reqwest::Url, p
     // Everyone's relayed calls to one exchange together stay well under what it would ban this server for.
     let rate = match url.host_str() {
         Some("api-pub.bitfinex.com") => limits::RELAY_BITFINEX,
-        Some("open-api.bingx.com") => limits::RELAY_BINGX,
+        Some("open-api.bingx.com" | "open-api-vst.bingx.com") => limits::RELAY_BINGX,
         _ => limits::RELAY_HOST,
     };
     if !state.limits.take_shared(rate, url.host_str().unwrap_or_default(), address.as_deref()) {
@@ -477,12 +489,20 @@ mod tests {
         assert!(!ok("https://futures.kraken.com/api/charts/v1/trade/../../derivatives/api/v3/sendorder"), "a prefix after `..` is resolved");
         assert!(ok("https://www.okx.com/api/v5/market/history-candles?instId=BTC-USDT&bar=1H"));
         assert!(!ok("https://www.okx.com/api/v5/trade/order"));
+        // The order system's markets, prices and clock where a network blocks the exchange; its orders go another way.
+        for u in ["https://fapi.binance.com/fapi/v1/exchangeInfo", "https://api.binance.com/api/v3/exchangeInfo?symbolStatus=TRADING", "https://api.bybit.com/v5/market/instruments-info?category=linear&limit=1000", "https://openapi.okx.com/api/v5/public/instruments?instType=SWAP"] {
+            assert!(ok(u), "{u}");
+        }
+        assert!(!ok("https://openapi.okx.com/api/v5/trade/order") && !ok("https://api.bybit.com/v5/order/create"));
         assert!(ok("https://fapi.binance.com/fapi/v1/depth?symbol=BTCUSDT&limit=1000"));
         assert!(ok("https://open-api.bingx.com/openApi/swap/v3/quote/klines?symbol=BTC-USDT&interval=1h&limit=1000"));
         assert!(ok("https://openapi.blofin.com/api/v1/market/candles?instId=BTC-USDT&bar=1H&limit=1440"));
         assert!(!ok("https://openapi.blofin.com/api/v1/account/balance"), "nothing of an account's");
         assert!(ok("https://fapi.bitunix.com/api/v1/futures/market/kline?symbol=BTCUSDT&interval=1h&limit=200&endTime=1796220000000"));
         assert!(!ok("https://fapi.bitunix.com/api/v1/futures/account?marginCoin=USDT"), "nothing of an account's");
+        assert!(ok("https://fapi.bitunix.com/api/v1/futures/market/depth?symbol=BTCUSDT&limit=1&t=1798053287315"));
+        assert!(ok("https://open-api-vst.bingx.com/openApi/swap/v2/quote/contracts") && !ok("https://open-api-vst.bingx.com/openApi/swap/v2/trade/openOrders"));
+        assert!(ok("https://open-api.bingx.com/openApi/swap/v2/server/time?timestamp=1798053287315"));
         assert!(ok("https://contract.mexc.com/api/v1/contract/kline/BTC_USDT?interval=Min60&start=1796720000&end=1796727000"));
         assert!(!ok("https://contract.mexc.com/api/v1/private/account/assets"), "nothing of an account's");
         assert!(!ok("https://api.prod.nado.xyz/archive/v1"), "Nado's candles are a POST");

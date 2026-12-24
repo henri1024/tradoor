@@ -35,10 +35,10 @@ import { formatPrice } from '../lib/format';
 import { accountPicked, askAddAccount, coinOfMarket, follow, leverage, openAccounts, order, pickedAccount, placeOf, runAlgo, spotMarket, spotOfMarket, spotRead, trade, unlock } from '../trade/client';
 import { coins, pct, price, short, usd } from '../trade/format';
 import { fillEstimate } from '../trade/fill-estimate';
-import { countdown, fundingRate, nextFunding } from '../trade/funding-now';
+import { countdown, fundingNow, type FundingNow } from '../trade/funding-now';
 import { Slider } from '../trade/Slider';
 import { orderLiq } from '../trade/liq';
-import { baseOf, isSpot, netName, PAPER_ID, SPOT_QUOTE, VENUE_INFO, VENUE_LIST, VENUE_NAME, type AccountRef, type Network, type Venue, type AlgoSpec, type Kind, type OrderRequest } from '../trade/protocol';
+import { baseOf, isSpot, netName, PAPER_ID, spotOn, SPOT_QUOTE, VENUE_INFO, VENUE_LIST, VENUE_NAME, type AccountRef, type Network, type Venue, type AlgoSpec, type Kind, type OrderRequest } from '../trade/protocol';
 import { Opening } from '../trade/Opening';
 import type { GuideKind } from '../trade/OrderGuide';
 import '../trade/trade.css';
@@ -262,7 +262,7 @@ function Ticket(props: { panel: TradePanelState; account: AccountRef; market: st
   const known = () => trade.markets()[place()];
   // Where tradoor trades an exchange's spot too, the ticket takes the one the chart shows, until the other is picked
   // here; a new market goes by its chart again. A pair is `BTC/USDT`, a perpetual `BTC`.
-  const hasSpot = () => !!VENUE_INFO[a().venue].spot;
+  const hasSpot = () => !!spotOn(a());
   const [product, setProduct] = createSignal<{ market: string; spot: boolean } | null>(null);
   const chosen = () => (product()?.market === props.market ? product()!.spot : null);
   const wantsSpot = () => hasSpot() && (chosen() ?? spotMarket(props.market));
@@ -929,7 +929,7 @@ export async function venueProduct(a: AccountRef, coin: string): Promise<{ marke
   // Training trades Binance's USDT perpetuals, its own chart's markets.
   if (a.venue === 'paper') return { market: `binance-perp:${coin}USDT`, symbol: `${coin}USDT` };
   if (isSpot(coin)) {
-    const p = (await catalog()).products.find((p) => p.venue === VENUE_INFO[a.venue].spot && p.quote === SPOT_QUOTE && p.base === baseOf(coin));
+    const p = (await catalog()).products.find((p) => p.venue === spotOn(a) && p.quote === SPOT_QUOTE && p.base === baseOf(coin));
     return p ? { market: p.market, symbol: coin } : null;
   }
   const venue = `${a.venue}-perp`;
@@ -947,12 +947,12 @@ export async function venueProduct(a: AccountRef, coin: string): Promise<{ marke
 type PlainKind = 'market' | 'limit' | 'stop';
 const PLAIN: PlainKind[] = ['market', 'limit', 'stop'];
 
-/** The coin's funding: the rate the next settlement pays, an hour's worth, and the time to it. */
+/** The coin's funding: the rate the next settlement pays, and the time to it. */
 function Funding(props: { venue: Venue; network: Network; coin: string }) {
-  const [rate, setRate] = createSignal<number | null>(null);
+  const [funding, setFunding] = createSignal<FundingNow | null>(null);
   const [now, setNow] = createSignal(Date.now());
-  const read = () => void fundingRate(props.venue, props.network, props.coin).then(setRate);
-  createEffect(on(() => [props.venue, props.network, props.coin], () => (setRate(null), read())));
+  const read = () => void fundingNow(props.venue, props.network, props.coin).then(setFunding);
+  createEffect(on(() => [props.venue, props.network, props.coin], () => (setFunding(null), read())));
   let minute = Math.floor(Date.now() / 60_000);
   const timer = setInterval(() => {
     setNow(Date.now());
@@ -961,11 +961,11 @@ function Funding(props: { venue: Venue; network: Network; coin: string }) {
   }, 1000);
   onCleanup(() => clearInterval(timer));
   return (
-    <Show when={rate() !== null}>
-      <div class="om-funding" data-tip="Funding is paid every hour. Above zero, longs pay shorts; below zero, shorts pay longs. The countdown is to the next payment">
+    <Show when={funding()}>
+      <div class="om-funding" data-tip="What the next funding pays. Above zero, longs pay shorts; below zero, shorts pay longs. The countdown is to that payment">
         <span class="dim">{tl('Funding rate / Countdown')}</span>
         <span class="num">
-          {(rate()! * 100).toFixed(4)}% / {countdown(nextFunding(now()) - now())}
+          {(funding()!.rate * 100).toFixed(4)}% / {countdown(funding()!.next - now())}
         </span>
       </div>
     </Show>

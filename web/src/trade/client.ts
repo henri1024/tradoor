@@ -21,7 +21,7 @@ import './keypad';
 import { mayHold } from './holder';
 import { cutShort, watchLeaving } from './algo-notice';
 import { noteFills } from './fill-notify';
-import { DEFAULT_GUARDS, isSpot, PAPER_ID, spotPair, VENUE_INFO, type AccountRef, type AccountState, type Activity, type AlgoSpec, type AlgoState, type Books, type FromWorker, type FundingPay, type Guards, type Link, type MarketInfo, type Network, type OpenOrder, type OrderRequest, type PastOrder, type Position, type ToWorker, type VaultState, type Venue } from './protocol';
+import { DEFAULT_GUARDS, isSpot, PAPER_ID, spotOn, spotPair, VENUE_INFO, type AccountRef, type AccountState, type Activity, type AlgoSpec, type AlgoState, type Books, type FromWorker, type FundingPay, type Guards, type Link, type MarketInfo, type Network, type OpenOrder, type OrderRequest, type PastOrder, type Position, type ToWorker, type VaultState, type Venue } from './protocol';
 import { personalSign, signTyped, walletAccount, walletById, walletError } from './wallet';
 
 const COUNT_KEY = 'tradeAccounts';
@@ -263,6 +263,8 @@ export async function connectLighter(network: Network, label: string, apiKeyInde
 }
 
 /** An exchange's own API key, pasted with its secret and passphrase (Bitget). */
+/** A key pair made in the worker for an exchange that takes one: its public half, to paste there. */
+export const makeKeyPair = () => ask<string>((id) => ({ t: 'keyPair', id }));
 export const connectApiKey = async (o: { venue: Venue; network: Network; label: string; apiKey: string; secret: string; passphrase: string }) => notOpen(o.venue, o.network) ?? err(ask((id) => ({ t: 'apiKey', id, ...o })));
 
 export const importKey = async (o: { venue: Venue; network: Network; owner: string; label: string; key: string; accountIndex?: number; apiKeyIndex?: number }) =>
@@ -373,7 +375,7 @@ export function spotOfMarket(market: string, known: Map<string, MarketInfo> | un
 }
 
 /** What a chart's market trades as on an account's exchange: a spot chart's its spot pair, where tradoor trades it. */
-export const coinOnChart = (market: string, a: AccountRef): string | null => (spotMarket(market) && VENUE_INFO[a.venue].spot ? spotOfMarket : coinOfMarket)(market, markets()[placeOf(a)]);
+export const coinOnChart = (market: string, a: AccountRef): string | null => (spotMarket(market) && spotOn(a) ? spotOfMarket : coinOfMarket)(market, markets()[placeOf(a)]);
 
 export const trade = { accounts, states, links, books, markets, down, activity, vault, guards, ready, unanswered, algos, depths, rtts };
 

@@ -16,7 +16,7 @@ import { distance, exitPnl, markOf } from '../trade/liq';
 import { waitingExits } from '../trade/waiting-exits';
 import { fundingWhileOpen, realizedOf } from '../trade/realized';
 import { coins, pct, price, usd } from '../trade/format';
-import { isExit, isSpot, VENUE_INFO, VENUE_NAME, type AccountRef, type Fill, type FundingPay, type Holding, type OpenOrder, type PastOrder, type Position } from '../trade/protocol';
+import { isExit, isSpot, spotOn, VENUE_INFO, VENUE_NAME, type AccountRef, type Fill, type FundingPay, type Holding, type OpenOrder, type PastOrder, type Position } from '../trade/protocol';
 import { Opening } from '../trade/Opening';
 import '../trade/trade.css';
 import type { PositionsPanelState } from '../workspace/model';
@@ -102,7 +102,7 @@ export default function PositionsPanel(props: { panel: PositionsPanelState; extr
   const shown = createMemo(() => trade.accounts().filter((a) => (chosen() ? a.id === chosen() : a.venue !== 'paper')));
   const many = () => !chosen() && shown().length > 1;
   // Balances only where an account shown trades spot in tradoor, or the tab is open already.
-  const tabs = createMemo(() => every().filter((t) => t.id !== 'balances' || tab() === 'balances' || shown().some((a) => VENUE_INFO[a.venue].spot)));
+  const tabs = createMemo(() => every().filter((t) => t.id !== 'balances' || tab() === 'balances' || shown().some(spotOn)));
   const training = isTrainingPanel(props.panel.id);
   // Each item keeps its row object while the account keeps the item (trade/settle.ts), so a table
   // redraws only the rows that changed, not all of them on every price.
@@ -243,7 +243,7 @@ export default function PositionsPanel(props: { panel: PositionsPanelState; extr
               <Positions list={positions()} many={many()} />
             </Show>
             <Show when={tab() === 'balances'}>
-              <Balances list={holdings()} many={many()} reading={shown().some((a) => VENUE_INFO[a.venue].spot && a.mode === 'trade' && !trade.states()[a.id]?.holdings)} />
+              <Balances list={holdings()} many={many()} reading={shown().some((a) => spotOn(a) && a.mode === 'trade' && !trade.states()[a.id]?.holdings)} />
             </Show>
             <Show when={tab() === 'orders'}>
               <Orders list={orders()} many={many()} />

@@ -6,16 +6,16 @@
  * without an order, and a way to remove every key at once.
  */
 import { createEffect, createSignal, For, type JSX, Show } from 'solid-js';
-import { addWatch, clearPassphrase, connectApiKey, connectHyperliquid, connectLighter, importKey, KEY_DAYS, lock, remove, removeAll, rename, setGuards, setPassphrase, trade, unlock } from './client';
+import { addWatch, clearPassphrase, connectApiKey, connectHyperliquid, connectLighter, importKey, KEY_DAYS, lock, makeKeyPair, remove, removeAll, rename, setGuards, setPassphrase, trade, unlock } from './client';
 import { walletChoices, type WalletChoice } from './wallet';
 import { short } from './format';
 import { EXCHANGES, ExchangeLogo } from '../lib/exchanges';
 import { VenueLogo } from './venue-logo';
 import { API } from './hyperliquid';
-import { addable, netName, VENUE_INFO, VENUE_LIST, VENUE_NAME, type AccountRef, type Network, type Venue } from './protocol';
+import { addable, netName, TRIED_VENUES, VENUE_INFO, VENUE_LIST, VENUE_NAME, type AccountRef, type Network, type Venue } from './protocol';
 import { LIGHTER, TRADOOR_KEY_INDEX } from './venues/lighter';
-import { tl, tlf } from '../lib/i18n';
-import { everyExchange } from './present';
+import { tl, tlf, tlx } from '../lib/i18n';
+import { everyExchange, trying } from './present';
 import { closeOverlay, setJournalOpen, setTrainingOpen } from '../app/ui';
 import { Icon } from '../lib/icons';
 import { Group, Line } from './rows';
@@ -106,19 +106,19 @@ export function AccountRow(props: { a: AccountRef; onPick?: (id: string) => void
           fallback={
             <>
               <button class="tb" onClick={() => setEditing(true)}>
-                {tl('Rename')}
+                <span>{tl('Rename')}</span>
               </button>
               <button class="tb" data-tip="Remove the account and its key from this browser" onClick={() => setSure(true)}>
-                {tl('Remove')}
+                <span>{tl('Remove')}</span>
               </button>
             </>
           }
         >
           <button class="tb om-kill on" onClick={() => remove(a().id)}>
-            {tl(a().mode === 'trade' ? 'Remove it and its key?' : 'Remove it?')}
+            <span>{tl(a().mode === 'trade' ? 'Remove it and its key?' : 'Remove it?')}</span>
           </button>
           <button class="tb" onClick={() => setSure(false)}>
-            {tl('No')}
+            <span>{tl('No')}</span>
           </button>
         </Show>
       </div>
@@ -151,7 +151,7 @@ export type NetTag = { live: boolean; name: string };
 
 /** onDone: called once an account is added, so the page can go back to the list. */
 export function AddAccount(props: { venue?: Venue; onNetwork?: (n: NetTag) => void; onDone?: () => void } = {}) {
-  const [venue, setVenue] = createSignal<Venue>(props.venue ?? addable(everyExchange())[0] ?? 'bitget');
+  const [venue, setVenue] = createSignal<Venue>(props.venue ?? addable(everyExchange(), trying())[0] ?? 'bitget');
   const [network, setNetwork] = createSignal<Network>(VENUE_INFO[venue()].networks[0] ?? 'testnet');
   const [label, setLabel] = createSignal('');
   const [days, setDays] = createSignal(30);
@@ -187,7 +187,7 @@ export function AddAccount(props: { venue?: Venue; onNetwork?: (n: NetTag) => vo
       </Show>
       <Show when={!props.venue}>
         <div class="om-seg" role="radiogroup" aria-label={tl('Exchange')}>
-          <For each={addable(everyExchange())}>
+          <For each={addable(everyExchange(), trying())}>
             {(v) => (
               <button classList={{ on: venue() === v }} onClick={() => (setVenue(v), setNetwork(VENUE_INFO[v].networks[0] ?? 'testnet'))}>
                 {VENUE_NAME[v]}
@@ -195,6 +195,13 @@ export function AddAccount(props: { venue?: Venue; onNetwork?: (n: NetTag) => vo
             )}
           </For>
         </div>
+      </Show>
+      {/* One being tried out has no guide yet. */}
+      <Show when={!TRIED_VENUES.includes(venue())}>
+        <a class="om-guide" href={`/doc.html#${venue()}`} target="_blank" rel="noopener">
+          <span>{tlf('The full guide to connecting {0}', VENUE_NAME[venue()])}</span>
+          <span aria-hidden="true">↗</span>
+        </a>
       </Show>
       <Show when={VENUE_INFO[venue()].connect === 'wallet'} fallback={<ApiKeyAccount venue={venue()} onNetwork={props.onNetwork} onDone={props.onDone} />}>
       <NetworkPick venue={venue()} network={network()} onPick={setNetwork} />
@@ -322,7 +329,7 @@ export function AddAccount(props: { venue?: Venue; onNetwork?: (n: NetTag) => vo
 }
 
 /** Where each API-key exchange makes its keys, and what the key must be allowed. */
-const KEY_PAGE: Partial<Record<Venue, { url: string; needs: string; steps?: string[] }>> = {
+const KEY_PAGE: Partial<Record<Venue, { url: string; /** Said where there are no steps. */ needs?: string; steps?: string[]; /** What to know of the key besides. */ note?: string }>> = {
   bitget: {
     url: 'https://www.bitget.com/account/newapi',
     needs: 'Make it on a unified trading account (UTA), with Futures orders, holdings and UTA management read-write (and Spot trade, to trade spot), and withdrawals off.',
@@ -335,10 +342,67 @@ const KEY_PAGE: Partial<Record<Venue, { url: string; needs: string; steps?: stri
       'Confirm with your 2FA code, then copy the API key, secret key and passphrase into the fields below. The secret is shown only once.',
     ],
   },
+  binance: {
+    url: 'https://www.binance.com/en/my/settings/api-management',
+    steps: [
+      'Open your Futures account on Binance first: a key made before it cannot trade futures.',
+      'Press Make a key pair below and copy the public key.',
+      'On Binance, choose Create API, then Self-generated, and paste the public key there.',
+      'Edit its restrictions: tick Enable Futures, and Enable Spot & Margin Trading if you trade spot. Then save.',
+      'Leave Enable Withdrawals off. tradoor never needs it.',
+      'Copy the API key Binance shows into the field below. The private half is in this browser already.',
+    ],
+    note: 'A system-generated key and its secret work too, but Binance lets one trade only when it is bound to IP addresses you choose.',
+  },
+  bybit: {
+    url: 'https://www.bybit.com/app/user/api-management',
+    steps: [
+      'Your Bybit account must be a unified trading account (UTA). Upgrade a classic one on Bybit first.',
+      'Click Create New Key and choose System-generated API Keys. Do not pick a third-party application: tradoor is not on that list.',
+      'Permissions: read-write. Under Unified Trading, tick Orders and Positions, and Spot trade if you trade spot.',
+      'Leave Withdrawal off. tradoor never needs it, and refuses a key that has it.',
+      'Confirm with your 2FA code, then copy the API key and its secret into the fields below. The secret is shown only once.',
+    ],
+    note: 'Bound to no IP address, the key lasts 90 days. Renew it on Bybit before then and it keeps working here.',
+  },
+  okx: {
+    url: 'https://www.okx.com/account/my-api',
+    steps: [
+      'To trade perpetuals, your OKX account must be in Futures mode or above, not Spot mode. Change it under Account mode, in the menu of OKX’s trading page.',
+      'Click Create API key. For its purpose, keep API trading.',
+      'Give it a name and a passphrase. Keep the passphrase: OKX cannot show it again.',
+      'Permissions: Read and Trade. Leave Withdraw off: tradoor never needs it, and refuses a key that has it.',
+      'Confirm with your 2FA code, then copy the API key, secret key and passphrase into the fields below. The secret is shown only once.',
+    ],
+    note: 'Bound to no IP address, OKX removes the key after 14 days without use.',
+  },
+  bingx: {
+    url: 'https://bingx.com/en/accounts/api',
+    steps: [
+      'If you have never traded Perpetual Futures on BingX, open it there first and accept its terms.',
+      'Click Create API and give the key a name.',
+      'A new key can only read. Edit it: tick Perpetual Futures Trading, and Spot Trading if you trade spot. Then save.',
+      'Leave withdrawals and transfers off. tradoor never needs them, and refuses a key that can withdraw.',
+      'Leave its IP addresses empty: requests pass through tradoor’s server, so a key bound to your own address would be refused.',
+      'Copy the API key and its secret into the fields below. The secret is shown only once.',
+    ],
+    note: 'Bound to no IP address, BingX deletes the key after 14 days without use. The same key works on its demo.',
+  },
+  bitunix: {
+    url: 'https://www.bitunix.com/account/api-management',
+    steps: [
+      'Verify your identity on Bitunix first: its API is for verified accounts only.',
+      'Click Create API and give the key a name.',
+      'For its purpose choose Trading API, and for its permission Trade.',
+      'Leave its IP addresses empty: requests pass through tradoor’s server, so a key bound to your own address would be refused.',
+      'Confirm with the code Bitunix sends you, then copy the API key and its secret into the fields below.',
+    ],
+    note: 'Perpetuals only: Bitunix’s spot API lacks what tradoor needs. It takes no stop that opens a position either; stops that close one work.',
+  },
   gate: { url: 'https://www.gate.com/myaccount/apikeys', needs: 'Give it Perpetual Futures read and trade (and Spot read and trade, to trade spot), and nothing for withdrawals.' },
 };
 
-/** An account added with an exchange's own API key, its secret and (Bitget's) passphrase. */
+/** An account added with an exchange's own API key, its secret and (Bitget's, OKX's) passphrase; or, on Binance, by a key pair made here. */
 function ApiKeyAccount(props: { venue: Venue; onNetwork?: (n: NetTag) => void; onDone?: () => void }) {
   const info = () => VENUE_INFO[props.venue];
   const [network, setNetwork] = createSignal<Network>(info().networks[0] ?? 'testnet');
@@ -347,11 +411,23 @@ function ApiKeyAccount(props: { venue: Venue; onNetwork?: (n: NetTag) => void; o
   const [apiKey, setApiKey] = createSignal('');
   const [secret, setSecret] = createSignal('');
   const [passphrase, setPassphrase] = createSignal('');
+  /** The public half of a key pair made here; the trade worker holds the other. */
+  const [shared, setShared] = createSignal('');
+  const [copied, setCopied] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal('');
   const [done, setDone] = createSignal('');
   const name = () => label().trim() || `${info().name} ${trade.accounts().filter((a) => a.venue === props.venue).length + 1}`;
   const page = () => KEY_PAGE[props.venue];
+  const pair = async () => {
+    setError('');
+    setCopied(false);
+    const r = await makeKeyPair();
+    if (r.error || !r.data) return setError(r.error ?? '');
+    setSecret('');
+    setShared(r.data);
+  };
+  const copy = () => void navigator.clipboard.writeText(shared()).then(() => setCopied(true), () => setError(tl('This browser would not copy it: select the key and copy it by hand')));
   const connect = async () => {
     setBusy(true);
     setError('');
@@ -363,6 +439,7 @@ function ApiKeyAccount(props: { venue: Venue; onNetwork?: (n: NetTag) => void; o
     setSecret('');
     setPassphrase('');
     setApiKey('');
+    setShared('');
     setLabel('');
     props.onDone?.();
   };
@@ -395,6 +472,7 @@ function ApiKeyAccount(props: { venue: Venue; onNetwork?: (n: NetTag) => void; o
               </li>
               <For each={steps().slice(1)}>{(s) => <li>{tl(s)}</li>}</For>
             </ol>
+            <Show when={page()!.note}>{(note) => <p class="om-note">{tl(note())}</p>}</Show>
           </details>
         )}
       </Show>
@@ -405,20 +483,52 @@ function ApiKeyAccount(props: { venue: Venue; onNetwork?: (n: NetTag) => void; o
             <a href={page()!.url} target="_blank" rel="noopener">
               {tlf("{0}'s API page", info().name)}
             </a>,
-            tl(page()!.needs),
+            tl(page()!.needs ?? ''),
           )}
         </p>
       </Show>
+      <Show when={info().keyPair}>
+        <Show
+          when={shared()}
+          fallback={
+            <button class="dbtn om-mkpair" onClick={() => void pair()}>
+              <span>{tl('Make a key pair')}</span>
+            </button>
+          }
+        >
+          <div class="om-pair">
+            <pre class="num">{shared()}</pre>
+            <div class="om-pactions">
+              <button class="dbtn primary" onClick={copy}>
+                <span>{tl(copied() ? 'Copied' : 'Copy the public key')}</span>
+              </button>
+              <button class="tb" onClick={() => setShared('')}>
+                <span>{tl('Use a secret key instead')}</span>
+              </button>
+            </div>
+          </div>
+          <p class="dim om-note">{tlf('Paste it on {0}, then put the API key you get below. Keep this page open until then: the private half is kept once the key is connected.', info().name)}</p>
+        </Show>
+      </Show>
       <input class="om-input num" autocomplete="off" placeholder={tl('API key')} value={apiKey()} onInput={(e) => setApiKey(e.currentTarget.value)} />
-      <input class="om-input num" type="password" autocomplete="off" placeholder={tl('Secret key')} value={secret()} onInput={(e) => setSecret(e.currentTarget.value)} />
+      <Show when={!shared()}>
+        <input class="om-input num" type="password" autocomplete="off" placeholder={tl('Secret key')} value={secret()} onInput={(e) => setSecret(e.currentTarget.value)} />
+      </Show>
       <Show when={info().passphrase}>
         <input class="om-input num" type="password" autocomplete="off" placeholder={tl('API passphrase')} value={passphrase()} onInput={(e) => setPassphrase(e.currentTarget.value)} />
         <p class="dim om-note">{tlf('Required: the API passphrase you set when you made the key on {0}.', info().name)}</p>
       </Show>
-      <button class="om-primary" disabled={busy() || !apiKey().trim() || !secret().trim() || (!!info().passphrase && !passphrase())} onClick={() => void connect()}>
+      <button class="om-primary" disabled={busy() || !apiKey().trim() || (!secret().trim() && !shared()) || (!!info().passphrase && !passphrase())} onClick={() => void connect()}>
         {busy() ? tl('Checking the key…') : tl('Connect the key')}
       </button>
+      <Show when={info().direct}>
+        <p class="dim om-note">
+          {tlf("The secret key stays sealed in this browser and is never sent to tradoor. Requests go from this browser straight to {0}. Only where a network blocks {0} do they pass through tradoor's server, which then sees the {1} and keeps nothing. tradoor places, changes and cancels orders with the key, and has no way to withdraw.", info().name, info().passphrase ? tl('API key and its passphrase') : tlx('sent', 'API key'))}
+        </p>
+      </Show>
+      <Show when={!info().direct}>
       <p class="dim om-note">{tl("The secret key stays sealed in this browser and is never sent to tradoor. The API key (for Bitget, its passphrase too) goes with each request through tradoor's server, which keeps neither. tradoor places, changes and cancels orders with the key, and has no way to move funds.")}</p>
+      </Show>
       <Show when={error()}>
         <p class="warn om-note">▲ {error()}</p>
       </Show>
@@ -445,7 +555,7 @@ export function Vault() {
   return (
     <div class="om-set">
       <Group title="How the keys are kept">
-      <Line title="In this browser only" desc="Every secret key and wallet key stays in this browser; tradoor's server never receives one. Bitget and Gate take no orders straight from a web page, so requests signed here pass through tradoor's server with the API key and, for Bitget, its passphrase; it keeps neither. Each key is kept here under layers of encryption:" stack>
+      <Line title="In this browser only" desc={trying() ? "Every secret key and wallet key stays in this browser; tradoor's server never receives one. Requests signed here go straight to the exchange, except to Bitget, Gate, BingX and Bitunix, which take none from a web page, and to Binance, Bybit or OKX where a network blocks them: those pass through tradoor's server with the API key and, for Bitget and OKX, its passphrase, and it keeps neither. Each key is kept here under layers of encryption:" : "Every secret key and wallet key stays in this browser; tradoor's server never receives one. Bitget and Gate take no orders straight from a web page, so requests signed here pass through tradoor's server with the API key and, for Bitget, its passphrase; it keeps neither. Each key is kept here under layers of encryption:"} stack>
       <ol class="om-layers">
         <li class="on">
           <b>{tl('Its own key')}</b> — {tl('AES-256-GCM, made for that key alone')}
@@ -539,7 +649,7 @@ export function Vault() {
           <li>
             {rich('{0} holds this browser’s key as a locked {1}: not even DevTools can show its bytes.', <b>wrap</b>, <code>CryptoKey</code>)}
           </li>
-          <li>{tl('None of these keys is kept on tradoor’s server. The Network tab shows what is sent: signed requests, which carry the API key and, for Bitget, its passphrase, but never a secret or wallet key.')}</li>
+          <li>{tl(trying() ? 'None of these keys is kept on tradoor’s server. The Network tab shows what is sent: signed requests, which carry the API key and, for Bitget and OKX, its passphrase, but never a secret or wallet key.' : 'None of these keys is kept on tradoor’s server. The Network tab shows what is sent: signed requests, which carry the API key and, for Bitget, its passphrase, but never a secret or wallet key.')}</li>
         </ol>
         <p class="warn">{rich('Delete nothing there: without {0}, every key kept here is gone for good. Remove accounts from this page instead.', <b>wrap</b>)}</p>
       </details>
