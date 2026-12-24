@@ -102,6 +102,7 @@ ready(DrawingSettings, StudySettings, TimeframeMenu);
 /** The card over a flow mark: loaded the first time one is hovered. */
 const FlowLens = lazy(() => import('../components/FlowLens'));
 const FootprintLens = lazy(() => import('../components/FootprintLens').then((m) => ({ default: m.FootprintLens })));
+const ProfileLens = lazy(() => import('../components/ProfileLens').then((m) => ({ default: m.ProfileLens })));
 const Heatmap = lazy(() => import('../components/Heatmap').then((m) => ({ default: m.Heatmap })));
 const StrategyTester = lazy(() => import('../components/StrategyTester').then((m) => ({ default: m.StrategyTester })));
 
@@ -456,6 +457,10 @@ function ChartPanelMount(props: ChartPanelProps & { lost: () => void }) {
   const hoveredCell = () => {
     const c = legend()?.footprint;
     return c ? { at: c.time, price: c.price, step: c.step, buy: c.buy, sell: c.sell, x: c.x, y: c.y } : null;
+  };
+  const hoveredProfileCell = () => {
+    const c = legend()?.profileCell;
+    return c ? { ...c } : null;
   };
 
   const hoveredFlow = () => {
@@ -2669,6 +2674,9 @@ function ChartPanelMount(props: ChartPanelProps & { lost: () => void }) {
             {(h) => (
               <FootprintLens cell={h()} box={box} market={market()} />
             )}
+          </Show>
+          <Show when={hoveredProfileCell()}>
+            {(h) => <ProfileLens cell={h()} box={box} market={market()} />}
           </Show>
           <Show when={trainingCard()}>
             {(card) => (
