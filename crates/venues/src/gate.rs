@@ -203,6 +203,11 @@ mod tests {
         let perp = parse_archive("1704067200,6525003,77.942,81.7,74.15,78.55\n", Some(0.01)).unwrap();
         assert_eq!((perp[0].open.as_str(), perp[0].close.as_str(), perp[0].volume.as_str()), ("78.55", "77.942", "65250.03"));
         assert!(parse_archive("1704067200,1,2\n", None).is_err(), "a row of another shape is an error");
+        // PEPE under a millionth, as its files have it: each price to its last digit.
+        let pepe = parse_archive("1692907200,1388144,9.4117E-7,0.00000105559,9.1295E-7,0.0000010538\n", Some(10_000_000.0)).unwrap();
+        assert_eq!((pepe[0].close.as_str(), pepe[0].high.as_str(), pepe[0].low.as_str(), pepe[0].open.as_str()), ("0.00000094117", "0.00000105559", "0.00000091295", "0.0000010538"));
+        assert_eq!(crate::kline::to_ticks(tradoor_core::Interval::H4, &pepe).unwrap().to_candles()[0].low, 9.1295e-7);
+        assert_eq!(parse_archive("1692907200,1.5E+3,1,1,1,1\n", None).unwrap()[0].volume, "1500");
         assert_eq!(archive_url(Venue::GatePerp, "ORDI_USDT", tradoor_core::Interval::H1, "202401").unwrap(), "https://download.gatedata.org/futures_usdt/candlesticks_1h/202401/ORDI_USDT-202401.csv.gz");
         assert_eq!(contract_size(r#"{"name":"ORDI_USDT","quanto_multiplier":"0.01"}"#), Some(0.01));
     }
@@ -293,7 +298,7 @@ pub fn contract_size(body: &str) -> Option<f64> {
 /// volume in coins for spot, in contracts for a perpetual (times `contract`,
 /// the coins in one, to give coins).
 pub fn parse_archive(csv: &str, contract: Option<f64>) -> Result<Vec<crate::OwnedKline>, VenueError> {
-    use crate::kline::{bar, coins};
+    use crate::kline::{bar, coins, decimal};
     let mut out = Vec::new();
     for line in csv.lines().filter(|l| !l.trim().is_empty()) {
         let f: Vec<&str> = line.split(',').map(str::trim).collect();
@@ -301,7 +306,7 @@ pub fn parse_archive(csv: &str, contract: Option<f64>) -> Result<Vec<crate::Owne
             let [t, v, c, h, l, o] = f.as_slice() else { return None };
             let volume = match contract {
                 Some(per) => coins(&Value::from(v.parse::<f64>().ok()? * per)),
-                None => Some((*v).to_string()),
+                None => decimal(&Value::from(*v)),
             };
             bar(t.parse::<i64>().ok()? * 1000, &Value::from(*o), &Value::from(*h), &Value::from(*l), &Value::from(*c), volume)
         };

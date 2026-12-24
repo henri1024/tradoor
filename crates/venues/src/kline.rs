@@ -36,7 +36,7 @@ impl OwnedKline {
 /// keeps: never in exponent form (`1e-5`), which the codec does not read.
 pub fn decimal(v: &serde_json::Value) -> Option<String> {
     if let Some(s) = v.as_str() {
-        return Some(s.to_string());
+        return Some(written_out(s));
     }
     let f = v.as_f64()?;
     let text = f.to_string();
@@ -45,6 +45,29 @@ pub fn decimal(v: &serde_json::Value) -> Option<String> {
     }
     let fixed = format!("{f:.12}");
     Some(fixed.trim_end_matches('0').trim_end_matches('.').to_string())
+}
+
+/// Decimal text in exponent form (`9.3213E-7`, how Gate's monthly files have
+/// PEPE's prices under a millionth) as the same digits written out. Moved, not
+/// computed: a price is kept to its last digit. Any other text as it is.
+fn written_out(text: &str) -> String {
+    let plain = || {
+        let (digits, exponent) = text.split_once(['e', 'E'])?;
+        let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+        let point = int.len() as i32 + exponent.parse::<i32>().ok().filter(|e| (-30..=30).contains(e))?;
+        if int.is_empty() || !int.bytes().chain(frac.bytes()).all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let all = format!("{int}{frac}");
+        Some(if point <= 0 {
+            format!("0.{}{all}", "0".repeat(-point as usize))
+        } else if point as usize >= all.len() {
+            format!("{all}{}", "0".repeat(point as usize - all.len()))
+        } else {
+            format!("{}.{}", &all[..point as usize], &all[point as usize..])
+        })
+    };
+    plain().unwrap_or_else(|| text.to_string())
 }
 
 /// Decimal text an exchange computed in floats (`3.372300000000001`), to eight
