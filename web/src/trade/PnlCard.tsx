@@ -5,6 +5,7 @@
  * PNG, made in this browser.
  */
 import { createEffect, createSignal, onMount } from 'solid-js';
+import { readJson, writePref } from '../lib/prefs';
 import { toast } from '../lib/toasts';
 import { price } from './format';
 import { VENUE_NAME, type Venue } from './protocol';
@@ -31,6 +32,8 @@ export interface Shot {
 
 const W = 1200;
 const H = 630;
+/** The two ticks as last left, in this browser. */
+const TICKS = 'pnlCard';
 
 function css(name: string, fallback: string) {
   const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -157,8 +160,11 @@ function draw(c: HTMLCanvasElement, p: Shot, showMoney: boolean, showPrices: boo
 
 export function PnlCard(props: { shot: Shot; onClose: () => void }) {
   let canvas!: HTMLCanvasElement;
-  const [money, setMoney] = createSignal(true);
-  const [prices, setPrices] = createSignal(true);
+  // The money is off until it is ticked; both ticks are kept as they change, picture saved or not.
+  const kept = readJson(TICKS) as { money?: unknown; prices?: unknown } | null;
+  const [money, setMoney] = createSignal(kept?.money === true);
+  const [prices, setPrices] = createSignal(kept?.prices !== false);
+  const keep = () => writePref(TICKS, JSON.stringify({ money: money(), prices: prices() }));
   const [logo, setLogo] = createSignal<HTMLImageElement | null>(null);
   const [mark, setMark] = createSignal<ExchangeMark | null>(null);
   onMount(() => {
@@ -205,10 +211,10 @@ export function PnlCard(props: { shot: Shot; onClose: () => void }) {
         <footer>
           <span class="om-card-opts">
             <label class="om-check">
-              <input type="checkbox" checked={money()} onChange={(e) => setMoney(e.currentTarget.checked)} /> {tl('The money')}
+              <input type="checkbox" checked={money()} onChange={(e) => (setMoney(e.currentTarget.checked), keep())} /> {tl('The money')}
             </label>
             <label class="om-check">
-              <input type="checkbox" checked={prices()} onChange={(e) => setPrices(e.currentTarget.checked)} /> {props.shot.closed ? tl('Entry and exit') : tl('Entry and mark')}
+              <input type="checkbox" checked={prices()} onChange={(e) => (setPrices(e.currentTarget.checked), keep())} /> {props.shot.closed ? tl('Entry and exit') : tl('Entry and mark')}
             </label>
           </span>
           <span class="om-card-acts">
