@@ -6,24 +6,25 @@
  * each chart given one, as tall as its top edge is dragged.
  *
  * It goes back as far as the chart can be taken at its timeframe, and opens on
- * some forty thousand of its bars. The line is the market's days, read whole
+ * the 1,440 bars about its window. The line is the market's days, read whole
  * (forty kilobytes for seven years), not the bars the chart holds: with those
  * alone it would show no more than the chart does. The engine tells it what
  * the chart shows after each frame, on a port of its own (`MiniView`), and is
  * sent back where it is moved to.
  */
-import { createEffect, createMemo, createSignal, on, onCleanup, onMount, Show, untrack } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, untrack } from 'solid-js';
 import { call, chartSlot, lastPrice, send } from '../engine/client';
 import url from '../engine/mini.ts?worker&url';
 import type { MiniView } from '../engine/protocol';
+import { useDismiss } from '../lib/dismiss';
 import { pointerDrag } from '../lib/drag';
 import { marketPrice, roughDecimals } from '../lib/format';
 import { tl } from '../lib/i18n';
 import { Icon } from '../lib/icons';
-import { symbolOf } from '../lib/markets';
-import { DAY, dateMarks, detailFor, dragged, firstFrom, followed, gripAt, HEIGHT, heightOf, heights, MIN_BARS, opensAt, SPANS, timeAt, timeframeFor, viewAt, windowBox, withDetail, xOf, zoomed, type Grip, type Line, type Span } from '../lib/minimap';
+import { parseMarket, symbolOf } from '../lib/markets';
+import { DAY, dateMarks, detailFor, dragged, firstFrom, followed, gripAt, HEIGHT, heightOf, heights, HOUR, leastFor, MIN_BARS, opensAt, readAll, readFor, SPANS, spanWord, timeAt, timeframeFor, viewAt, windowBox, withDetail, xOf, zoomed, type Grip, type Line, type Span } from '../lib/minimap';
 import { isTradeBars, tfLabel, tfMs } from '../lib/timeframes';
-import { formatDateTime } from '../lib/timezone';
+import { formatDateTime, offsetMinutes, timeZone } from '../lib/timezone';
 import { watchPixels } from '../lib/pixel-size';
 import { readJson, readPref, writePref } from '../lib/prefs';
 import { palette, type Palette } from '../panels/flow-canvas';
@@ -34,24 +35,25 @@ import './minimap.css';
 
 /** Fewer days than this are read again as hours. */
 const YOUNG_DAYS = 90;
-const HOUR = 3_600_000;
 /** A view is read in finer bars once it has stood this long. */
 const DETAIL_MS = 400;
 
 const lineOf = (b: { time: ArrayLike<number>; close: ArrayLike<number> }): Line => ({ time: Float64Array.from(b.time), close: Float64Array.from(b.close) });
 
 /** Finer bars as they were last read, by market and length: for another strip of the same market, and for one shown again. */
-const finer = new Map<string, { span: Span; line: Promise<Line | null> }>();
+const finer = new Map<string, { span: Span; at: number; line: Promise<Line | null> }>();
 const covers = (a: Span, b: Span): boolean => a.from <= b.from && a.to >= b.to;
+/** What was read that is still of use for a view: for one that comes to now, read no longer ago than `old`. */
+const serves = (read: { span: Span; at: number }, view: Span, old: number): boolean => covers(read.span, { from: view.from, to: Math.min(view.to, read.at) }) && Math.min(view.to, Date.now()) - read.at < old;
+const keptFor = (key: string, view: Span) => {
+  const kept = finer.get(key);
+  return kept && serves(kept, view, (view.to - view.from) / 40) ? kept : undefined;
+};
 function readFiner(market: string, bars: string, span: Span) {
   const key = `${market} ${bars}`;
-  const kept = finer.get(key);
-  if (kept && covers(kept.span, span)) return kept;
-  const line = call('lowerBars', { market, interval: bars, barMs: Math.ceil(span.to - span.from), times: [Math.floor(span.from)] }).then(
-    ([got]) => (got?.time.length ? lineOf(got) : null),
-    () => null,
-  );
-  const read = { span, line };
+  const ask = (of: Span) => call('lowerBars', { market, interval: bars, barMs: Math.ceil(of.to - of.from), times: [Math.floor(of.from)] }).then(([got]) => (got?.time.length ? lineOf(got) : null));
+  const line = readAll(ask, { from: span.from, to: Math.min(span.to, Date.now()) }, tfMs(bars)).catch(() => null);
+  const read = { span, at: Date.now(), line };
   finer.delete(key);
   finer.set(key, read);
   if (finer.size > 8) finer.delete(finer.keys().next().value!);
@@ -61,9 +63,16 @@ function readFiner(market: string, bars: string, span: Span) {
 }
 
 /** How much of the history was last asked for by hand, by timeframe; kept by this browser. */
-const chosen = (readJson('minimap-spans') ?? {}) as Record<string, number>;
+const chosen = (readJson('minimap-ranges') ?? {}) as Record<string, number>;
 /** All there is, however long that grows. */
 const ALL = 1e15;
+/** The lengths a reader can ask for one of their own in. */
+const UNITS = [
+  { name: 'Hours', ms: HOUR },
+  { name: 'Days', ms: DAY },
+  { name: 'Weeks', ms: 7 * DAY },
+  { name: 'Months', ms: 30 * DAY },
+];
 
 /** How tall they stand, all alike, by this browser: minimap.css has the workspace make room for it. */
 let height = 0;
@@ -133,12 +142,18 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
   const [days, setDays] = createSignal<Line | null>(null);
   /** Read, and there was none. */
   const [bare, setBare] = createSignal(false);
-  const [fine, setFine] = createSignal<(Line & { bars: string; span: Span }) | null>(null);
-  /** When the hour is out: the strip ends there. */
-  const nextHour = () => Math.ceil(Date.now() / HOUR) * HOUR;
-  const [end, setEnd] = createSignal(nextHour());
+  const [fine, setFine] = createSignal<(Line & { bars: string; span: Span; at: number }) | null>(null);
+  /** The strip ends at the next five minutes. */
+  const soon = () => Math.ceil(Date.now() / 300_000) * 300_000;
+  const [end, setEnd] = createSignal(soon());
   const today = createMemo(() => Math.ceil(end() / DAY));
-  const clock = setInterval(() => setEnd(nextHour()), 60_000);
+  /** The price each minute since what was read, in place of reading a short view again for them. */
+  let trail: [number, number][] = [];
+  const clock = setInterval(() => {
+    const now = price();
+    if (now) trail = [...trail.slice(-600), [Date.now(), now]];
+    setEnd(soon());
+  }, 60_000);
   onCleanup(() => clearInterval(clock));
   createEffect(
     on([market, today], ([m], was) => {
@@ -149,6 +164,7 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
         setBare(false);
         setFine(null);
         setSpan(null);
+        trail = [];
       }
       if (!m) return;
       const read = async (bars: string) => lineOf(await call('marketBars', { market: m, timeframe: bars, bars: 600, all: true }));
@@ -183,10 +199,13 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
   const [span, setSpan] = createSignal<Span | null>(null);
   const view = createMemo((): Span | null => span() ?? whole(), null, { equals: same });
   const put = (next: Span) => setSpan(next.to - next.from >= whole()!.to - whole()!.from ? null : next);
-  const choose = (next: Span) => {
+  /** Wider than asked for, as its chart's window came to need more. */
+  let stretched = false;
+  const choose = (next: Span, want?: number) => {
+    stretched = !!want && want < next.to - next.from;
     put(next);
-    chosen[timeframe()!] = span() ? next.to - next.from : ALL;
-    writePref('minimap-spans', JSON.stringify(chosen));
+    chosen[timeframe()!] = want ?? (span() ? next.to - next.from : ALL);
+    writePref('minimap-ranges', JSON.stringify(chosen));
   };
   /** The strip takes the measure of its chart anew, once that is told of. */
   let fit = true;
@@ -195,9 +214,19 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
     const [w, all, s] = [window_(), whole(), untrack(span)];
     if (!w || !all || grip()) return;
     const tf = untrack(timeframe);
-    if (fit && shown() && tf) {
+    if (!tf) return;
+    const [want, least, middle] = [chosen[tf] ?? opensAt(tfMs(tf)), leastFor(w), (w.from + w.to) / 2];
+    if (fit && shown()) {
       fit = false;
-      put(viewAt(all, chosen[tf] ?? opensAt(tfMs(tf)), (w.from + w.to) / 2));
+      stretched = want < least;
+      put(viewAt(all, Math.max(want, least), middle));
+    } else if (s && s.to - s.from < w.to - w.from) {
+      // The chart zoomed out past it: all lit, it would say nothing.
+      stretched = true;
+      put(viewAt(all, least, middle));
+    } else if (stretched && want >= least) {
+      stretched = false;
+      put(viewAt(all, want, middle));
     } else if (s) {
       const next = followed(all, s, w);
       if (next !== s) put(next);
@@ -208,15 +237,20 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
     const [s, d] = [view(), days()];
     if (!s || !d) return '';
     if (!span() && s.from <= d.time[0]!) return SPANS[0]!.label;
-    const n = (s.to - s.from) / DAY;
-    return SPANS.find((o) => Math.abs(o.ms / DAY - n) < 0.5)?.label ?? (n >= 360 ? `${(n / 365).toFixed(1).replace('.0', '')}Y` : n >= 45 ? `${Math.round(n / 30.4)}M` : `${Math.round(n)}D`);
+    return spanWord(s.to - s.from);
   });
-  const step = () => {
+  const [menu, setMenu] = createSignal(false);
+  useDismiss(menu, () => setMenu(false));
+  const [many, setMany] = createSignal('');
+  const [unit, setUnit] = createSignal(0);
+  /** An index and a ratio have no finer bars to be read: days alone, of which a short view would show one or two. */
+  const hasFiner = () => !!market() && !['index', undefined].includes(parseMarket(market()!)?.venue);
+  const least = () => (window_() ? leastFor(window_()!) : 0);
+  /** So much of it, about the chart's window and never less than that needs. */
+  const pick = (ms: number) => {
+    setMenu(false);
     const [all, w] = [whole(), window_()];
-    if (!all) return;
-    const now = span() ? span()!.to - span()!.from : Number.POSITIVE_INFINITY;
-    const next = SPANS.find((o) => o.ms < now - DAY && o.ms < all.to - all.from) ?? SPANS[0]!;
-    choose(viewAt(all, next.ms, w ? (w.from + w.to) / 2 : all.to));
+    if (all && ms > 0) choose(viewAt(all, Math.max(ms, least()), w ? (w.from + w.to) / 2 : all.to), Math.min(ms, ALL));
   };
 
   // Zoomed in, a day a point is coarse: the view is read again in hours, one request of the exchange.
@@ -225,16 +259,17 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
     const bars = s && detailFor(s);
     if (!m || !s || !bars || (days()?.time.length ?? 0) < YOUNG_DAYS) return;
     const f = untrack(fine);
-    if (f?.bars === bars && covers(f.span, s)) return;
-    const kept = finer.get(`${m} ${bars}`);
+    // The minutes since are its own trail's.
+    if (f?.bars === bars && serves(f, s, HOUR)) return;
+    const kept = keptFor(`${m} ${bars}`, s);
     let current = true;
     const timer = setTimeout(
       async () => {
-        const read = readFiner(m, bars, s);
+        const read = kept ?? keptFor(`${m} ${bars}`, s) ?? readFiner(m, bars, readFor(s, Date.now()));
         const line = await read.line;
-        if (current && line) setFine({ ...line, bars, span: read.span });
+        if (current && line) setFine({ ...line, bars, span: read.span, at: read.at });
       },
-      kept && covers(kept.span, s) ? 0 : DETAIL_MS,
+      kept ? 0 : DETAIL_MS,
     );
     onCleanup(() => {
       current = false;
@@ -263,7 +298,7 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
     setAsked((due = to));
     frame ||= requestAnimationFrame(flush);
   };
-  const least = () => MIN_BARS * tfMs(timeframe() ?? '1m');
+  const fewest = () => MIN_BARS * tfMs(timeframe() ?? '1m');
 
   const press = (e: PointerEvent) => {
     const [v, w] = [view(), window_()];
@@ -273,14 +308,14 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
     const kind = gripAt(windowBox(v, width, w), e.offsetX);
     const [x0, per] = [e.clientX, (v.to - v.from) / width];
     // Beside the window: its middle comes under the pointer, and the drag goes on from there.
-    const from = kind ? w : dragged('move', w, timeAt(v, width, e.offsetX) - (w.from + w.to) / 2, whole()!, least());
+    const from = kind ? w : dragged('move', w, timeAt(v, width, e.offsetX) - (w.from + w.to) / 2, whole()!, fewest());
     setAt(e.offsetX);
     setGrip(kind ?? 'move');
     if (!kind) go(from, 'move');
     stop = pointerDrag(
       (ev) => {
         setAt(ev.clientX - host.getBoundingClientRect().left);
-        go(dragged(kind ?? 'move', from, (ev.clientX - x0) * per, whole()!, least()), kind ?? 'move');
+        go(dragged(kind ?? 'move', from, (ev.clientX - x0) * per, whole()!, fewest()), kind ?? 'move');
       },
       () => {
         // Asked for once more: held still before it was let go, the chart was there already and nothing
@@ -325,7 +360,7 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
     if (!all || !v || grip()) return;
     e.preventDefault();
     const d = e.deltaY || e.deltaX;
-    if (d) choose(zoomed(all, v, timeAt(v, width, e.offsetX), Math.exp(-Math.max(-60, Math.min(60, e.deltaMode ? d * 20 : d)) / 200)));
+    if (d) choose(zoomed(all, v, timeAt(v, width, e.offsetX), Math.exp(-Math.max(-60, Math.min(60, e.deltaMode ? d * 20 : d)) / 200), least()));
   };
   const key = (e: KeyboardEvent) => {
     const w = window_();
@@ -334,7 +369,7 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
     // Its own arrows, not the page's: those step the timeframe.
     e.preventDefault();
     e.stopPropagation();
-    go(dragged('move', w, (by * (w.to - w.from)) / 2, whole()!, least()), 'move');
+    go(dragged('move', w, (by * (w.to - w.from)) / 2, whole()!, fewest()), 'move');
   };
   const cursor = createMemo(() => {
     const [x, v, w] = [at(), view(), window_()];
@@ -407,8 +442,8 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
     ctx.fillRect(0, 0, w, h);
     const [v, l] = [view(), line()];
     if (!v || !l) return;
-    const now = replay() || v.to < whole()!.to ? null : price();
-    const is = [w, h, canvas.width, canvas.height, p, l, v.from, v.to, replay(), nearly(now)];
+    const now = replay() || v.to < Date.now() ? null : price();
+    const is = [w, h, canvas.width, canvas.height, p, l, v.from, v.to, replay(), nearly(now), trail];
     if (is.some((it, i) => it !== drawn[i])) {
       drawn = is;
       for (const c of [plain, lit]) [c.width, c.height] = [canvas.width, canvas.height];
@@ -478,7 +513,7 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
     ctx.font = `9px ${p.font}`;
     ctx.textBaseline = 'alphabetic';
     ctx.textAlign = 'left';
-    for (const m of dateMarks(v, Math.max(1, Math.floor(w / 90)))) {
+    for (const m of dateMarks(v, Math.max(1, Math.floor(w / 90)), offsetMinutes(timeZone(), v.to) * 60_000)) {
       const px = Math.round(x(m.time)) + 0.5;
       ctx.globalAlpha = 0.1;
       ctx.fillStyle = p.text;
@@ -492,7 +527,10 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
     const last = Math.min(l.time.length, firstFrom(l.time, Math.min(v.to, stop)) + (Number.isFinite(stop) ? 0 : 1));
     const pts: [number, number][] = [];
     for (let i = first; i < last; i++) if (Number.isFinite(l.close[i]!)) pts.push([l.time[i]!, l.close[i]!]);
-    if (now) pts.push([Math.max(Date.now(), pts.at(-1)?.[0] ?? 0), now]);
+    if (now) {
+      const read = l.time.at(-1) ?? 0;
+      pts.push(...trail.filter(([t]) => t > read), [Math.max(Date.now(), pts.at(-1)?.[0] ?? 0), now]);
+    }
     if (pts.length < 2) return;
     let [lo, hi] = [Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY];
     for (const [, c] of pts) [lo, hi] = [Math.min(lo, c), Math.max(hi, c)];
@@ -544,9 +582,49 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
           <span>{chart() ? `${symbolOf(market()!)} ${tfLabel(timeframe()!)}` : tl('Minimap')}</span>
         </span>
       </Show>
-      <button class="mini-span" disabled={!whole()} onClick={step} data-tip="How much of the history is on the minimap. Scroll over it to zoom">
+      <button class="mini-span" disabled={!whole()} aria-expanded={menu()} onPointerDown={(e) => e.stopPropagation()} onClick={() => setMenu(!menu())} data-tip="How much of the history is on the minimap. Scroll over it to zoom">
         <span>{word() && tl(word())}</span>
       </button>
+      <Show when={menu() && whole()}>
+        {(all) => (
+          <div class="menu mini-menu" onPointerDown={(e) => e.stopPropagation()}>
+            <div class="mini-steps">
+              <For each={SPANS.filter((o) => o.ms === Number.POSITIVE_INFINITY || (o.ms < all().to - all().from && (o.ms >= 7 * DAY || hasFiner())))}>
+                {(o) => {
+                  const small = () => o.ms < least();
+                  return (
+                    <button class="num" classList={{ cur: span() ? word() === o.label : o.ms === Number.POSITIVE_INFINITY, off: small() }} aria-disabled={small()} data-tip={small() ? 'The chart shows more than this. Zoom in on it first' : undefined} onClick={() => !small() && pick(o.ms)}>
+                      <span>{tl(o.label)}</span>
+                    </button>
+                  );
+                }}
+              </For>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                pick(Number(many()) * UNITS[unit()]!.ms);
+              }}
+            >
+              <label class="field num">
+                <span>
+                  <input type="number" min="1" step="any" placeholder={tl('Custom')} aria-label={tl('How many')} value={many()} onInput={(e) => setMany(e.currentTarget.value)} />
+                </span>
+              </label>
+              <label class="field unit">
+                <span>
+                  <select aria-label={tl('Unit')} value={unit()} onChange={(e) => setUnit(Number(e.currentTarget.value))}>
+                    <For each={UNITS}>{(u, i) => <option value={i()}>{tl(u.name)}</option>}</For>
+                  </select>
+                </span>
+              </label>
+              <button type="submit" disabled={!(Number(many()) > 0)}>
+                <span>{tl('Show')}</span>
+              </button>
+            </form>
+          </div>
+        )}
+      </Show>
       <div
         ref={host}
         class="mini-strip"

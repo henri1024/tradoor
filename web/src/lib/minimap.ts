@@ -17,19 +17,24 @@ export interface Line {
   close: Float64Array;
 }
 
-export const DAY = 86_400_000;
+export const HOUR = 3_600_000;
+export const DAY = 24 * HOUR;
 
-/** What the strip's button steps through: all there is, then the time about the chart's window. */
+/** What the strip's menu offers: all there is, then the time about the chart's window. */
 export const SPANS: readonly { label: string; ms: number }[] = [
   { label: 'All', ms: Number.POSITIVE_INFINITY },
   { label: '1Y', ms: 365 * DAY },
   { label: '3M', ms: 91 * DAY },
   { label: '1M', ms: 30 * DAY },
   { label: '1W', ms: 7 * DAY },
+  { label: '3D', ms: 3 * DAY },
+  { label: '1D', ms: DAY },
+  { label: '12H', ms: 12 * HOUR },
+  { label: '4H', ms: 4 * HOUR },
 ];
 
 /** The closest the strip is zoomed in, and the fewest bars its window is dragged to. */
-const MIN_VIEW = 2 * DAY;
+const MIN_VIEW = HOUR;
 export const MIN_BARS = 10;
 /** The window is drawn no narrower than this, and takes handles from this on. */
 export const MIN_WINDOW = 7;
@@ -39,8 +44,19 @@ const NEAR = 6;
 
 const length = (s: Span): number => s.to - s.from;
 
-/** How much of the history the strip opens on for a chart of `barMs` bars: a month of minutes, five of 5m, years of hours. With all of it a chart's few hours are a hair at the right edge. */
-export const opensAt = (barMs: number): number => Math.max(MIN_VIEW, 43_200 * barMs);
+/** The least of the history the strip shows of a chart: its window with room beside it to be moved in and held by. */
+export const leastFor = (window: Span): number => Math.max(MIN_VIEW, 1.1 * length(window));
+
+/** A length of history in a word: the step it is, else in years, months, days or hours. */
+export function spanWord(ms: number): string {
+  const step = SPANS.find((o) => Math.abs(ms / o.ms - 1) < 0.02);
+  if (step) return step.label;
+  const n = ms / DAY;
+  return n >= 360 ? `${(n / 365).toFixed(1).replace('.0', '')}Y` : n >= 45 ? `${Math.round(n / 30.4)}M` : n >= 2 ? `${Math.round(n)}D` : `${Math.round(n * 24)}H`;
+}
+
+/** How much of the history the strip opens on for a chart of `barMs` bars, until its reader asks for another length: 1,440 of them. A day of minutes, five of 5m, two weeks of 15m, two months of hours, four years of days: what a trade at that timeframe is judged by. */
+export const opensAt = (barMs: number): number => Math.max(MIN_VIEW, 1_440 * barMs);
 
 /** `ms` of the history about `at`, within it. */
 export function viewAt(whole: Span, ms: number, at: number): Span {
@@ -49,9 +65,9 @@ export function viewAt(whole: Span, ms: number, at: number): Span {
   return { from, to: from + ms };
 }
 
-/** Zoomed by `factor` (above 1: closer) with the time under the pointer held there. */
-export function zoomed(whole: Span, view: Span, at: number, factor: number): Span {
-  const ms = Math.max(MIN_VIEW, length(view) / factor);
+/** Zoomed by `factor` (above 1: closer), to `least` at the closest, with the time under the pointer held there. */
+export function zoomed(whole: Span, view: Span, at: number, factor: number, least = MIN_VIEW): Span {
+  const ms = Math.max(Math.min(least, length(view)), length(view) / factor);
   if (!(ms < length(whole))) return whole;
   const from = Math.min(whole.to - ms, Math.max(whole.from, at - ((at - view.from) / length(view)) * ms));
   return { from, to: from + ms };
@@ -107,8 +123,9 @@ export function timeframeFor(ms: number, timeframe: string, list: readonly strin
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 /** The dates marked along a view, `most` at the most: years, then months, then days. */
-export function dateMarks(view: Span, most: number): { time: number; label: string }[] {
-  if (!(length(view) > 0) || most < 1) return [];
+export function dateMarks(at: Span, most: number, offset = 0): { time: number; label: string }[] {
+  if (!(length(at) > 0) || most < 1) return [];
+  const view = { from: at.from + offset, to: at.to + offset };
   const start = new Date(view.from);
   const [y, m] = [start.getUTCFullYear(), start.getUTCMonth()];
   const days = length(view) / DAY;
@@ -116,9 +133,17 @@ export function dateMarks(view: Span, most: number): { time: number; label: stri
   const step = [1, 2, 5, 10].find((n) => days / n <= most);
   const out: { time: number; label: string }[] = [];
   const add = (time: number, label: string) => {
-    if (time > view.from && time < view.to) out.push({ time, label });
+    if (time > view.from && time < view.to) out.push({ time: time - offset, label });
   };
   const named = (d: Date) => (d.getUTCMonth() === 0 ? String(d.getUTCFullYear()) : MONTHS[d.getUTCMonth()]!);
+  const hours = days <= 3 && [1, 2, 3, 6, 12].find((n) => (days * 24) / n <= most);
+  if (hours) {
+    for (let t = Math.ceil(view.from / (hours * HOUR)) * hours * HOUR; t < view.to; t += hours * HOUR) {
+      const d = new Date(t);
+      add(t, d.getUTCHours() ? `${String(d.getUTCHours()).padStart(2, '0')}:00` : d.getUTCDate() === 1 ? named(d) : String(d.getUTCDate()));
+    }
+    return out;
+  }
   if (step !== undefined && days < 75) {
     // Days counted within each month, so the first of one is always marked.
     for (let t = Date.UTC(y, m, start.getUTCDate() + 1); t < view.to; t += DAY) {
@@ -165,7 +190,31 @@ export function withDetail(days: Line, fine: Line | null): Line {
 /** The bars a view is read again in, finer than days: enough for a line, and one request of an exchange. */
 export function detailFor(view: Span): string | null {
   const days = length(view) / DAY;
-  return days <= 5 ? '15m' : days <= 45 ? '1h' : days <= 200 ? '4h' : null;
+  return days <= 0.25 ? '1m' : days <= 1.5 ? '5m' : days <= 5 ? '15m' : days <= 45 ? '1h' : days <= 200 ? '4h' : null;
+}
+
+/** What is read for a view in finer bars: a short one with half as much again on either side, so that the chart can go on a way before more is read. Nothing after `now`. */
+export function readFor(view: Span, now: number): Span {
+  const more = length(view) <= 5 * DAY ? length(view) / 2 : 0;
+  return { from: view.from - more, to: Math.max(view.to, Math.min(view.to + more, now)) };
+}
+
+/** A stretch's closes, asked for again where an exchange sends fewer bars at a time than it holds: the newest of them or the oldest, as it does. */
+export async function readAll(ask: (span: Span) => Promise<Line | null>, span: Span, barMs: number): Promise<Line | null> {
+  const parts: Line[] = [];
+  let { from, to } = span;
+  for (let i = 0; i < 5 && to - from > 2 * barMs; i++) {
+    const got = await ask({ from, to });
+    const n = got?.time.length ?? 0;
+    if (!got || n === 0) break;
+    parts.push(got);
+    if (got.time[0]! - from > 2 * barMs) to = got.time[0]!;
+    else from = got.time[n - 1]! + barMs;
+  }
+  if (parts.length < 2) return parts[0] ?? null;
+  parts.sort((a, b) => a.time[0]! - b.time[0]!);
+  const all = (of: 'time' | 'close') => Float64Array.from(parts.flatMap((p) => [...p[of]]));
+  return { time: all('time'), close: all('close') };
 }
 
 /** A price's height up the strip, 0 to 1: by its logarithm, so a coin's first years are not a flat line. */

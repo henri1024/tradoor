@@ -1,5 +1,5 @@
 import { assert, assertAlmostEquals, assertEquals } from 'jsr:@std/assert';
-import { DAY, dateMarks, detailFor, dragged, firstFrom, followed, gripAt, HEIGHT, heightOf, heights, MIN_WINDOW, opensAt, timeAt, timeframeFor, viewAt, windowBox, withDetail, xOf, zoomed } from './minimap.ts';
+import { DAY, dateMarks, detailFor, dragged, firstFrom, followed, gripAt, HEIGHT, heightOf, heights, HOUR, leastFor, MIN_WINDOW, opensAt, readAll, readFor, spanWord, timeAt, timeframeFor, viewAt, windowBox, withDetail, xOf, zoomed } from './minimap.ts';
 
 const whole = { from: 0, to: 2_600 * DAY };
 const span = (a: number, b: number) => ({ from: a * DAY, to: b * DAY });
@@ -18,7 +18,12 @@ Deno.test('a zoom holds the time under the pointer', () => {
   assertEquals(view, span(650, 1_950));
   assertAlmostEquals(xOf(view, 1_000, 1_300 * DAY), xOf(whole, 1_000, 1_300 * DAY));
   assertEquals(zoomed(whole, view, 1_300 * DAY, 0.1), whole);
-  assertEquals(zoomed(whole, view, 1_300 * DAY, 1e6).to - zoomed(whole, view, 1_300 * DAY, 1e6).from, 2 * DAY);
+  const closest = zoomed(whole, view, 1_300 * DAY, 1e6);
+  assertEquals(Math.round(closest.to - closest.from), HOUR);
+  // No closer than its chart's window needs, and never wider for being zoomed in.
+  const held = zoomed(whole, view, 1_300 * DAY, 1e6, 3 * DAY);
+  assertEquals(Math.round((held.to - held.from) / HOUR), 72);
+  assertEquals(zoomed(whole, span(10, 11), 10.5 * DAY, 2, 3 * DAY), span(10, 11));
 });
 
 Deno.test('the view follows the chart only once its window leaves it', () => {
@@ -33,10 +38,10 @@ Deno.test('the view follows the chart only once its window leaves it', () => {
 });
 
 Deno.test('the strip opens on what the chart\'s timeframe is read by, not on seven years of minutes', () => {
-  assertEquals([60_000, 300_000, 3_600_000].map((ms) => opensAt(ms) / DAY), [30, 150, 1_800]);
-  assertEquals(opensAt(1_000), 2 * DAY);
+  assertEquals([60_000, 300_000, 900_000, 3_600_000, 14_400_000].map((ms) => opensAt(ms) / DAY), [1, 5, 15, 60, 240]);
+  assertEquals([opensAt(1_000), opensAt(30_000)], [HOUR, 12 * HOUR]);
   // Where a timeframe goes back less far than that, all it has.
-  assertEquals(viewAt(span(2_253, 2_600), opensAt(900_000), 2_600 * DAY), span(2_253, 2_600));
+  assertEquals(viewAt(span(2_590, 2_600), opensAt(900_000), 2_600 * DAY), span(2_590, 2_600));
 });
 
 Deno.test('a window of an hour in seven years can still be seen and held', () => {
@@ -92,7 +97,7 @@ Deno.test('finer bars stand in for the days they cover', () => {
   assertEquals([...withDetail(days, fine).close], [1, 5, 6, 7, 8, 4]);
   assert(withDetail(days, null) === days);
   assertEquals(firstFrom(days.time, 11), 2);
-  assertEquals([detailFor(span(0, 2)), detailFor(span(0, 30)), detailFor(span(0, 150)), detailFor(span(0, 365))], ['15m', '1h', '4h', null]);
+  assertEquals([4 / 24, 0.5, 1, 2, 30, 150, 365].map((n) => detailFor(span(0, n))), ['1m', '5m', '5m', '15m', '1h', '4h', null]);
 });
 
 Deno.test('prices stand by their logarithm, and by themselves at or under zero', () => {
@@ -105,4 +110,50 @@ Deno.test('prices stand by their logarithm, and by themselves at or under zero',
 Deno.test('a strip dragged stays between its least and its most, and one kept as no number is the usual height', () => {
   assertEquals([heightOf(60.4), heightOf(-300), heightOf(9999)], [60, 28, 200]);
   assertEquals(heightOf(Number('x')), HEIGHT);
+});
+
+Deno.test('a length is said as its step, else in the unit that suits it', () => {
+  assertEquals([4 * HOUR, 12 * HOUR, DAY, 3 * DAY, 7 * DAY, 30 * DAY, 365 * DAY].map(spanWord), ['4H', '12H', '1D', '3D', '1W', '1M', '1Y']);
+  assertEquals([6 * HOUR, 36 * HOUR, 10 * DAY, 138 * DAY, 730 * DAY].map(spanWord), ['6H', '36H', '10D', '5M', '2Y']);
+});
+
+Deno.test('the strip shows more than its chart does', () => {
+  assertEquals(leastFor({ from: 0, to: 10 * HOUR }), 11 * HOUR);
+  assertEquals(leastFor({ from: 0, to: 60_000 }), HOUR);
+});
+
+Deno.test('a short day is marked by the hour, in the reader’s own zone', () => {
+  const at = (from: string, to: string, most: number, offset = 0) => dateMarks({ from: Date.parse(from), to: Date.parse(to) }, most, offset).map((m) => `${m.label}@${new Date(m.time).toISOString().slice(11, 16)}`);
+  assertEquals(at('2026-12-24T01:30Z', '2026-12-24T05:30Z', 6), ['02:00@02:00', '03:00@03:00', '04:00@04:00', '05:00@05:00']);
+  assertEquals(at('2026-12-23T06:00Z', '2026-12-24T06:00Z', 4, 8 * HOUR), ['18:00@10:00', '24@16:00', '06:00@22:00', '12:00@04:00']);
+});
+
+Deno.test('a short view is read with room either side, and no further than now', () => {
+  assertEquals(readFor(span(10, 11), 100 * DAY), span(9.5, 11.5));
+  assertEquals(readFor(span(10, 11), 11.2 * DAY), span(9.5, 11.2));
+  assertEquals(readFor(span(10, 40), 100 * DAY), span(10, 40));
+});
+
+Deno.test('bars an exchange sends a few at a time are asked for until the stretch is whole', async () => {
+  const MIN = 60_000;
+  const held = Array.from({ length: 700 }, (_, i) => i * MIN);
+  for (const newest of [true, false]) {
+    let asked = 0;
+    const line = await readAll(
+      ({ from, to }) => {
+        asked++;
+        const time = held.filter((t) => t >= from && t < to);
+        const page = Float64Array.from(newest ? time.slice(-300) : time.slice(0, 300));
+        return Promise.resolve({ time: page, close: page.map((t) => t / MIN) });
+      },
+      { from: 0, to: 700 * MIN },
+      MIN,
+    );
+    assertEquals([asked, line!.time.length], [3, 700]);
+    assertEquals([...line!.close], held.map((t) => t / MIN));
+  }
+  // Nothing before it was listed, and none at all.
+  let asked = 0;
+  assertEquals(await readAll(() => (asked++, Promise.resolve(null)), { from: 0, to: DAY }, MIN), null);
+  assertEquals(asked, 1);
 });

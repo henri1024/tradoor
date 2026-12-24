@@ -783,8 +783,9 @@ again at once.
 along the foot with the history of the chart in use and the stretch it shows lit
 on it, or under each chart whose own button asks for one, as tall as its top edge
 is dragged. It goes back as far as the chart can be
-taken at its timeframe and opens on 43,200 of its bars (a month of 1m): on seven
-years a minute chart's window is a hair at the right edge. Its line is the
+taken at its timeframe and opens on 1,440 of its bars (a day of 1m), or on what
+its reader last asked for at that timeframe, never less than the chart shows: on
+seven years a minute chart's window is a hair at the right edge. Its line is the
 market's daily bars, read whole and in finer ones for a short stretch, never the
 chart's own: a minute chart holds days, not years. The worker's side is
 `engine/mini.ts`, fetched with the first minimap shown. It tells the page the
