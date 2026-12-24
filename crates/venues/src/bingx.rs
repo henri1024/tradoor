@@ -141,6 +141,11 @@ fn text(v: &Value) -> Option<String> {
 /// Futures bars are objects, spot bars `[t, o, h, l, c, volume, closeTime, quoteVolume]`; returned oldest first.
 pub fn parse_klines(body: &str) -> Result<Vec<OwnedKline>, VenueError> {
     let v: Value = serde_json::from_str(body)?;
+    // Its answer for a stretch before a spot coin's listing: no bars, not a
+    // refusal. The same code refuses a range too long, which stays an error.
+    if v["code"] == 100_204 && v["msg"].as_str().is_some_and(|m| m.starts_with("No K-line data found")) {
+        return Ok(Vec::new());
+    }
     if v["code"].as_i64().is_some_and(|c| c != 0) {
         return Err(VenueError::Api { code: v["code"].as_i64().unwrap_or(-1), message: v["msg"].as_str().unwrap_or_default().to_string() });
     }
@@ -237,6 +242,8 @@ mod tests {
     fn a_throttled_page_is_a_refusal_not_an_empty_stretch() {
         assert!(parse_klines(r#"{"code":0,"msg":"请稍后重试","data":[]}"#).is_err());
         assert_eq!(parse_klines(r#"{"code":0,"msg":"","data":[]}"#).unwrap().len(), 0, "a stretch with no trades is still empty");
+        assert_eq!(parse_klines(r#"{"code":100204,"msg":"No K-line data found for ZEC_USDT with 4hour interval.","timestamp":1798113765617}"#).unwrap().len(), 0, "so is one from before the listing");
+        assert!(parse_klines(r#"{"code":100204,"msg":"The maximum query range for HYPE_USDT K-lines is 5040 days and 0 hours."}"#).is_err());
     }
     use super::*;
 
