@@ -171,7 +171,7 @@ async function fetchPartition(ref: MarketRef, base: string, { period, sha256 }: 
 function disjoint(list: readonly PartitionInfo[]): PartitionInfo[] {
   const out: PartitionInfo[] = [];
   for (const p of [...list].sort((a, b) => a.firstOpen - b.firstOpen)) {
-    if (out.length === 0 || p.firstOpen > out[out.length - 1]!.lastOpen) out.push(p);
+    if (out.length === 0 || p.firstOpen > out.at(-1)!.lastOpen) out.push(p);
   }
   return out;
 }
@@ -325,10 +325,10 @@ export class Series {
     if (this.cols.time.length === 0 && this.source === 'archive') {
       // The stored files and the bars since them are fetched together: the
       // manifest already says where the newest file ends.
-      const newest = this.partitions.length > 0 ? this.partitions[this.partitions.length - 1]!.lastOpen : 0;
+      const newest = this.partitions.at(-1)?.lastOpen ?? 0;
       const [, tail] = await Promise.all([this.loadPartitions(bars), this.tailFrom(intervalEnd(this.interval, newest))]);
       const held = this.cols.time;
-      this.addTail(tail, held.length > 0 ? intervalEnd(this.interval, held[held.length - 1]!) : 0);
+      this.addTail(tail, held.length > 0 ? intervalEnd(this.interval, held.at(-1)!) : 0);
     }
     while (this.cols.time.length < bars && !this.exhausted) {
       if ((await this.olderChunk(bars - this.cols.time.length)) === 0) this.exhausted = true;
@@ -471,7 +471,7 @@ export class Series {
   private async tail(): Promise<void> {
     const times = this.cols.time;
     if (times.length === 0) return;
-    const last = times[times.length - 1]!;
+    const last = times.at(-1)!;
     // A bar that closed seconds ago may have been read before the exchange had it
     // final: asked for again, the newer copy wins (joinCols).
     const from = Date.now() - intervalEnd(this.interval, last) < YOUNG_BAR_MS ? last : intervalEnd(this.interval, last);
