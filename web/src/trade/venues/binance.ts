@@ -10,7 +10,7 @@
  * named by its client id: tradoor's own, or the one Binance gave it.
  */
 import { PARTNER } from '../partner';
-import type { AccountRef, FundingPay, Network, OpenOrder, OrderRequest, PastOrder, Position } from '../protocol';
+import { isSpot, type AccountRef, type FundingPay, type Network, type OpenOrder, type OrderRequest, type PastOrder, type Position } from '../protocol';
 import { HOSTS, isOpen, KEY_REFUSED, PING, refusal, signedParams, signedQuery, statusOf, TIF_IN, TIF_OUT, WORDS, type Params } from './binance-api';
 import { BinanceSpot } from './binance-spot';
 import { CexConn, CexHub, clientId, decimals, keepKey, pooled, px, qty, type Ask, type Creds, type Held, type Leg, type Market, type Ref, type StopAsk, type Told, type ToldFill } from './cex';
@@ -209,8 +209,10 @@ export class BinanceConn extends CexConn<BinanceHub> {
     });
   }
 
-  override childId(): string {
-    return clientId(PARTNER.binance ? `x-${PARTNER.binance}` : '');
+  /** Futures and spot each have a code of their own. */
+  override childId(coin: string): string {
+    const code = isSpot(coin) ? PARTNER.binanceSpot : PARTNER.binance;
+    return clientId(code ? `x-${code}` : '');
   }
 
   protected begin() {
@@ -445,7 +447,7 @@ export class BinanceConn extends CexConn<BinanceHub> {
   }
 
   protected async send(asks: Ask[]): Promise<(string | null)[]> {
-    if (asks[0]!.m.coin.includes('/')) return pooled(asks, AT_ONCE, (a) => this.spot.place(a));
+    if (isSpot(asks[0]!.m.coin)) return pooled(asks, AT_ONCE, (a) => this.spot.place(a));
     const no = await pooled(asks, AT_ONCE, async (a) => {
       this.touched.add(a.m.symbol);
       const r = await this.order('order.place', { symbol: a.m.symbol, side: a.buy ? 'BUY' : 'SELL', type: 'LIMIT', timeInForce: TIF_IN[a.tif], quantity: qty(a.m, a.size), price: px(a.m, a.price), newClientOrderId: a.id, newOrderRespType: 'RESULT', ...(a.reduceOnly && !this.hedge ? { reduceOnly: 'true' } : {}), ...this.position(a.buy, a.reduceOnly) });
@@ -462,7 +464,7 @@ export class BinanceConn extends CexConn<BinanceHub> {
 
   /** Binance's name for a stop's kind. */
   private algo(params: Params): Promise<string | null> {
-    return this.order('algoOrder.place', { algoType: 'CONDITIONAL', clientAlgoId: this.childId(), ...params }).then((r) => r.error);
+    return this.order('algoOrder.place', { algoType: 'CONDITIONAL', clientAlgoId: this.childId(''), ...params }).then((r) => r.error);
   }
 
   protected async sendStop(a: StopAsk): Promise<string | null> {
@@ -479,7 +481,7 @@ export class BinanceConn extends CexConn<BinanceHub> {
   private nameOf = (r: Ref): string | null => r.cid ?? (r.id ? (r.order?.cloid ?? this.cids.get(r.id) ?? null) : null);
 
   protected async amend(r: Ref, price: number, size: number, buy: boolean): Promise<string | null> {
-    if (r.m.coin.includes('/')) return this.spot.amend(r, price, size, buy);
+    if (isSpot(r.m.coin)) return this.spot.amend(r, price, size, buy);
     const name = this.nameOf(r);
     if (!name) return WORDS['-2013']!;
     const a = await this.order('order.modify', { symbol: r.m.symbol, side: buy ? 'BUY' : 'SELL', origClientOrderId: name, quantity: qty(r.m, size), price: px(r.m, price) });
@@ -489,7 +491,7 @@ export class BinanceConn extends CexConn<BinanceHub> {
   }
 
   protected drop(refs: Ref[]): Promise<(string | null)[]> {
-    if (refs[0]!.m.coin.includes('/')) return pooled(refs, AT_ONCE, (r) => this.spot.cancel(r));
+    if (isSpot(refs[0]!.m.coin)) return pooled(refs, AT_ONCE, (r) => this.spot.cancel(r));
     return pooled(refs, AT_ONCE, async (r) => {
       const name = this.nameOf(r);
       if (!name) return WORDS['-2013']!;

@@ -386,7 +386,7 @@ const KEY_PAGE: Partial<Record<Venue, { url: string; /** Said where there are no
       'Leave its IP addresses empty: requests pass through tradoor’s server, so a key bound to your own address would be refused.',
       'Copy the API key and its secret into the fields below. The secret is shown only once.',
     ],
-    note: 'Bound to no IP address, BingX deletes the key after 14 days without use. The same key works on its demo.',
+    note: 'Bound to no IP address, BingX deletes the key after 14 days without use.',
   },
   bitunix: {
     url: 'https://www.bitunix.com/account/api-management',

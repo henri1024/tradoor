@@ -43,7 +43,7 @@ const ABOUT: Record<Venue, string> = {
   binance: 'An API key made on Binance, with futures trading on and withdrawals off. Live only.',
   bybit: 'An API key made on Bybit, with trading on and withdrawals off. Live only.',
   okx: 'An API key made on OKX, with trading on and withdrawals off. Live only.',
-  bingx: 'An API key made on BingX, with perpetual futures trading on and withdrawals off. Live or demo.',
+  bingx: 'An API key made on BingX, with perpetual futures trading on and withdrawals off. Live only.',
   bitunix: 'An API key made on Bitunix, with futures trading on and withdrawals off. Perpetuals only, live only.',
   paper: 'Training: paper money on Binance prices, kept by tradoor.',
 };

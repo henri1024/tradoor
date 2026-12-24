@@ -65,8 +65,8 @@ export interface Conn {
   childCancel(children: Child[], what: string | null): Promise<string | null>;
   /** `known`: the exchange has shown it at all — open, done, or a fill. An order just placed may not be shown yet. */
   childState(child: Child): { open: boolean; remaining: number; filled: number; avg: number; known: boolean };
-  /** A new id for a child order. */
-  childId(): string;
+  /** A new id for a child order of that coin. */
+  childId(coin: string): string;
 }
 
 export interface Candle {

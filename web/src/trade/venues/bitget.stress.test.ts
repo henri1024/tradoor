@@ -383,7 +383,7 @@ async function run(seed: number, hedge: boolean, steps: number, refuse: number):
     } else if (kind === 'scale') {
       // An algo's orders: a few at once, then maybe taken off again.
       const buy = random() < 0.5;
-      const kids = [0, 1, 2].map((i) => ({ id: c.childId(), coin: 'BTC', buy, size: 0.002, price: away(!buy), tif: i === 0 ? 'Alo' : 'Gtc', reduceOnly: false }));
+      const kids = [0, 1, 2].map((i) => ({ id: c.childId('BTC'), coin: 'BTC', buy, size: 0.002, price: away(!buy), tif: i === 0 ? 'Alo' : 'Gtc', reduceOnly: false }));
       what = `scale ${buy ? 'buy' : 'sell'} ${kids.map((k) => k.price).join(' ')}`;
       no = await c.childPlace(kids, 'Scale');
       if (!no && random() < 0.5) no = await c.childCancel(kids.slice(1), 'Scale');

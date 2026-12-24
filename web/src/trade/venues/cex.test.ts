@@ -317,7 +317,7 @@ each('an order gone by itself is no failure of the kill switch', async (r) => {
 // ---- the algos' orders ----
 
 each('an algo’s order is placed, moved and cancelled by tradoor’s own id until the exchange’s is known', async (r) => {
-  const child = { id: r.c.childId(), coin: 'BTC', buy: true, size: 0.01, price: 44_000, tif: 'Alo' as const, reduceOnly: false };
+  const child = { id: r.c.childId('BTC'), coin: 'BTC', buy: true, size: 0.01, price: 44_000, tif: 'Alo' as const, reduceOnly: false };
   assertEquals(r.c.childState(child).known, false);
   assertEquals(await r.c.childPlace([child], 'Chase'), null);
   assertEquals(await r.c.childMove({ ...child, price: 44_010 }, null), null);

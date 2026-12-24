@@ -54,7 +54,7 @@ export const VENUE_INFO: Record<Venue, VenueInfo> = {
   binance: { name: 'Binance', chart: 'binance-perp', spot: 'binance-spot', spotApart: true, networks: ['mainnet'], test: 'Demo', connect: 'apiKey', direct: true, keyPair: true, fee: { maker: 0.0002, taker: 0.0005 } },
   bybit: { name: 'Bybit', chart: 'bybit-perp', spot: 'bybit-spot', networks: ['mainnet'], test: 'Testnet', connect: 'apiKey', direct: true, fee: { maker: 0.0002, taker: 0.00055 } },
   okx: { name: 'OKX', chart: 'okx-perp', spot: 'okx-spot', networks: ['mainnet'], test: 'Demo', connect: 'apiKey', passphrase: true, direct: true, fee: { maker: 0.0002, taker: 0.0005 } },
-  bingx: { name: 'BingX', chart: 'bingx-perp', spot: 'bingx-spot', spotLive: true, spotApart: true, networks: ['mainnet', 'testnet'], test: 'Demo', connect: 'apiKey', fee: { maker: 0.0002, taker: 0.0005 } },
+  bingx: { name: 'BingX', chart: 'bingx-perp', spot: 'bingx-spot', spotLive: true, spotApart: true, networks: ['mainnet'], test: 'Demo', connect: 'apiKey', fee: { maker: 0.0002, taker: 0.0005 } },
   // Its spot API takes no order that fills at once or not at all, and tells no page of its fills: perpetuals alone.
   bitunix: { name: 'Bitunix', chart: 'bitunix-perp', networks: ['mainnet'], test: 'Testnet', connect: 'apiKey', fee: { maker: 0.0002, taker: 0.0006 } },
   // Training: paper trading on Binance's prices, the account kept by tradoor's server (venues/paper.ts).

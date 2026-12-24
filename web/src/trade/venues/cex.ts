@@ -768,7 +768,7 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     const size = onStep(m, held > 0 ? Math.min(req.size, held) : req.size);
     if (!(size > 0) || size < m.minQty) return `Below ${m.coin}'s smallest size on ${name}, ${Math.max(m.minQty, m.step)}`;
     const side = req.buy ? 'Buy' : 'Sell';
-    const id = this.childId();
+    const id = this.childId(req.coin);
     if (req.kind === 'stop' || req.kind === 'stopLimit') {
       const trigger = req.trigger ?? 0;
       if (!(trigger > 0)) return 'A stop needs its trigger price';
@@ -937,7 +937,7 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     return this.hub.byCoin.get(coin)?.tick ?? 0;
   }
 
-  childId(): string {
+  childId(_coin: string): string {
     return clientId();
   }
 

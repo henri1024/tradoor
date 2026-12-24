@@ -325,7 +325,7 @@ async function run(seed: number, steps: number, refuse: number): Promise<string[
       await c.snapshot();
     } else if (kind === 'scale') {
       const buy = random() < 0.5;
-      const kids = [0, 1, 2].map((i) => ({ id: c.childId(), coin: 'BTC', buy, size: 0.002, price: away(!buy), tif: i === 0 ? 'Alo' : 'Gtc', reduceOnly: false }));
+      const kids = [0, 1, 2].map((i) => ({ id: c.childId('BTC'), coin: 'BTC', buy, size: 0.002, price: away(!buy), tif: i === 0 ? 'Alo' : 'Gtc', reduceOnly: false }));
       what = `scale ${buy ? 'buy' : 'sell'} ${kids.map((k) => k.price).join(' ')}`;
       no = await c.childPlace(kids, 'Scale');
       if (!no && random() < 0.5) no = await c.childMove({ ...kids[1]!, price: away(!buy) }, 'Scale');

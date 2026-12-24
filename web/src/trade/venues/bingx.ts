@@ -555,7 +555,7 @@ export class BingxConn extends CexConn<BingxHub> {
     if (left < r.m.minQty || left * price < r.m.minUsd) return 'What is left of it is too small for BingX to place again: it stays where it is';
     const sent = wire ? this.sent.get(wire) : undefined;
     const tif = (sent?.tif ?? r.order?.tif ?? 'Gtc') as Ask['tif'];
-    const [id, since] = [this.childId(), Date.now()];
+    const [id, since] = [this.childId(r.m.coin), Date.now()];
     if (cid) this.ours.set(id, cid);
     if (from) this.moving.set(from, null), this.asked.add(from), this.instead.set(id, from);
     const params = { ...this.limit(r.m, buy, left, price, tif, sent?.reduceOnly ?? !!r.order?.reduceOnly, id), cancelReplaceMode: 'STOP_ON_FAILURE', ...(from ? { cancelOrderId: from } : { cancelClientOrderId: wire! }) };

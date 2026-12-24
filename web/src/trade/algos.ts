@@ -275,7 +275,7 @@ class Chase extends Algo {
     if (this.atLimit && open && Math.abs(open.price - price) < this.tick(price) / 2 && (s.buy ? bs.near > price : bs.near < price)) return this.end(open, 'The price went past its limit');
     if (!open) {
       if (Date.now() < this.retry) return;
-      const child: Child = { id: c.childId(), coin: s.coin, buy: s.buy, size: left, price, tif: 'Alo', reduceOnly: s.reduceOnly };
+      const child: Child = { id: c.childId(s.coin), coin: s.coin, buy: s.buy, size: left, price, tif: 'Alo', reduceOnly: s.reduceOnly };
       const no = await c.childPlace([child], null);
       if (no && !unanswered(no)) {
         // A post-only order that would have taken, most often: try again at the next price.
@@ -317,7 +317,7 @@ class Chase extends Algo {
       const bs = sides(this.book(), s.buy);
       if (bs && !this.small(left, bs.far)) {
         const px = this.onGrid(s.buy ? bs.far * (1 + this.guards.slippage) : bs.far * (1 - this.guards.slippage));
-        const child: Child = { id: c.childId(), coin: s.coin, buy: s.buy, size: left, price: px, tif: 'Ioc', reduceOnly: s.reduceOnly };
+        const child: Child = { id: c.childId(s.coin), coin: s.coin, buy: s.buy, size: left, price: px, tif: 'Ioc', reduceOnly: s.reduceOnly };
         const no = await c.childPlace([child], null);
         if (no && !unanswered(no)) return this.finish('failed', `${why}, and the rest was refused at the market: ${no}`);
         this.children.push(child);
@@ -448,7 +448,7 @@ class Twap extends Algo {
       return null;
     }
     const px = this.onGrid(s.buy ? bs.far * (1 + this.guards.slippage) : bs.far * (1 - this.guards.slippage));
-    const child: Child = { id: c.childId(), coin: s.coin, buy: s.buy, size, price: px, tif: 'Ioc', reduceOnly: s.reduceOnly };
+    const child: Child = { id: c.childId(s.coin), coin: s.coin, buy: s.buy, size, price: px, tif: 'Ioc', reduceOnly: s.reduceOnly };
     const no = await c.childPlace([child], null);
     if (!no || unanswered(no)) this.children.push(child);
     return no;
@@ -506,7 +506,7 @@ class OneShot extends Algo {
       const prices = at.map((t) => this.onGrid(s.from + (s.to - s.from) * bend(t, -s.priceSkew)));
       const weights = at.map((t) => Math.exp(s.sizeSkew * 2 * (t - 0.5)));
       const sizes = split(s.size, weights, this.market()?.szDecimals ?? 8);
-      const out = prices.map((price, i): Child => ({ id: c.childId(), coin: s.coin, buy: s.buy, size: sizes[i]!, price, tif: s.postOnly ? 'Alo' : 'Gtc', reduceOnly: s.reduceOnly }));
+      const out = prices.map((price, i): Child => ({ id: c.childId(s.coin), coin: s.coin, buy: s.buy, size: sizes[i]!, price, tif: s.postOnly ? 'Alo' : 'Gtc', reduceOnly: s.reduceOnly }));
       const tiny = out.find((o) => this.small(o.size, o.price));
       if (tiny) return `The smallest of the ${n} orders comes to $${(tiny.size * tiny.price).toFixed(2)}, under the smallest order, ${this.leastText(tiny.price)}: fewer orders, or a larger size`;
       return out;
@@ -521,7 +521,7 @@ class OneShot extends Algo {
       const w = Array.from({ length: n }, () => 1 + irregular * (Math.random() * 2 - 1));
       const sizes = split(s.size, w, this.market()?.szDecimals ?? 8);
       const px = this.onGrid(s.buy ? bs.far * (1 + this.guards.slippage) : bs.far * (1 - this.guards.slippage));
-      const out = sizes.map((size): Child => ({ id: c.childId(), coin: s.coin, buy: s.buy, size, price: px, tif: 'Ioc', reduceOnly: s.reduceOnly }));
+      const out = sizes.map((size): Child => ({ id: c.childId(s.coin), coin: s.coin, buy: s.buy, size, price: px, tif: 'Ioc', reduceOnly: s.reduceOnly }));
       if (out.some((o) => this.small(o.size, bs.far))) return `${n} slices are under the smallest order, ${this.leastText(bs.far)}: fewer slices, or a larger size`;
       return out;
     }
