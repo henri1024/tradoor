@@ -135,10 +135,13 @@ recorded in `data_gap`.
 A backfill with `--track` hands a market to the recorder even when it failed, if
 anything of it is stored: charts read what is stored, and only the recorder adds
 the days since and asks again for the months an exchange refused. `tradoor-recorder
---check` lists every stored market that is not current and why (not tracked, no
-manifest, months missing), asking no exchange, and the recorder logs the same
-list once a day. A chart whose stored bars end further back than its refresh
-reaches keeps the two apart, and reads what is between as it is scrolled back.
+--check` lists every market that is not kept current and why (not tracked, no
+manifest, months missing, a backfill that failed and stored nothing), asking no
+exchange, and the recorder logs the same list once a day. Volumes and turnover
+are kept to the last decimal an exchange sends where 63 bits hold it, and to as
+many as fit where they do not; prices always whole. A chart whose stored bars end
+further back than its refresh reaches keeps the two apart, and reads what is
+between as it is scrolled back.
 
 Every exchange request of the server, the recorder and a backfill goes through
 `tradoor_limits` (`crates/limits`): one budget per exchange allowance (Binance

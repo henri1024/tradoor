@@ -19,7 +19,7 @@
 use tradoor_core::time::{civil, utc};
 use tradoor_core::{Candle, Interval};
 
-use crate::decimal::{parse_decimal, rescale, to_f64};
+use crate::decimal::{parse_decimal, parse_wide, rescale, to_f64};
 use crate::varint::{put_i, put_u, Reader};
 
 pub const MAGIC: &[u8; 4] = b"TDC1";
@@ -156,45 +156,47 @@ impl TickCandles {
         Self { quote_scale: 0, quote_volume: None, trades: None, ..self.clone() }
     }
 
-    /// Parse klines exactly. Scales are the finest precision any row carries;
-    /// an optional column is kept only when every row has it.
+    /// Parse klines exactly. Scales are the finest precision any row carries,
+    /// but for the last decimals of volumes too large to be kept with them (see
+    /// `finest`); an optional column is kept only when every row has it.
     pub fn from_raw(interval: Interval, rows: &[RawCandle<'_>]) -> Result<Self, CodecError> {
         let dec = |s: &str| parse_decimal(s).ok_or_else(|| CodecError::BadNumber(s.to_string()));
+        let amount = |s: &str| parse_wide(s).and_then(|(v, scale)| Some((u128::try_from(v).ok()?, scale))).ok_or_else(|| CodecError::BadNumber(s.to_string()));
         let mut parsed = Vec::with_capacity(rows.len());
-        let (mut ps, mut vs, mut qs) = (0u8, 0u8, 0u8);
+        let mut ps = 0u8;
         let (mut has_quote, mut has_taker, mut has_trades) = (!rows.is_empty(), !rows.is_empty(), !rows.is_empty());
         for r in rows {
             let prices = [dec(r.open)?, dec(r.high)?, dec(r.low)?, dec(r.close)?];
-            let volume = dec(r.volume)?;
-            let quote = r.quote_volume.map(dec).transpose()?;
-            let taker = r.taker_buy_volume.map(dec).transpose()?;
+            let volume = amount(r.volume)?;
+            let quote = r.quote_volume.map(amount).transpose()?;
+            let taker = r.taker_buy_volume.map(amount).transpose()?;
             ps = prices.iter().map(|p| p.1).fold(ps, u8::max);
-            vs = vs.max(volume.1).max(taker.map_or(0, |t| t.1));
-            qs = qs.max(quote.map_or(0, |q| q.1));
             has_quote &= quote.is_some();
             has_taker &= taker.is_some();
             has_trades &= r.trades.is_some();
             parsed.push((r.open_time, prices, volume, quote, taker, r.trades));
         }
 
+        let vs = finest(parsed.iter().flat_map(|p| [Some(p.2), p.4]).flatten());
+        let qs = finest(parsed.iter().filter_map(|p| p.3));
         let mut out = Self { price_scale: ps, volume_scale: vs, quote_scale: qs, ..Self::empty(interval) };
         let (mut quote_col, mut taker_col, mut trades_col) = (Vec::new(), Vec::new(), Vec::new());
         let scaled = |(m, s): (i64, u8), to: u8, raw: &str| rescale(m, s, to).ok_or_else(|| CodecError::BadNumber(raw.to_string()));
-        let unsigned = |v: i64, raw: &str| u64::try_from(v).map_err(|_| CodecError::BadNumber(raw.to_string()));
+        let kept = |(v, s): (u128, u8), to: u8, raw: &str| volume_at(v, s, to).ok_or_else(|| CodecError::BadNumber(raw.to_string()));
         for (r, (t, prices, volume, quote, taker, trades)) in rows.iter().zip(parsed) {
             out.open_time.push(t);
             out.open.push(scaled(prices[0], ps, r.open)?);
             out.high.push(scaled(prices[1], ps, r.high)?);
             out.low.push(scaled(prices[2], ps, r.low)?);
             out.close.push(scaled(prices[3], ps, r.close)?);
-            out.volume.push(unsigned(scaled(volume, vs, r.volume)?, r.volume)?);
+            out.volume.push(kept(volume, vs, r.volume)?);
             if has_quote {
                 let raw = r.quote_volume.unwrap_or_default();
-                quote_col.push(unsigned(scaled(quote.expect("column present"), qs, raw)?, raw)?);
+                quote_col.push(kept(quote.expect("column present"), qs, raw)?);
             }
             if has_taker {
                 let raw = r.taker_buy_volume.unwrap_or_default();
-                taker_col.push(unsigned(scaled(taker.expect("column present"), vs, raw)?, raw)?);
+                taker_col.push(kept(taker.expect("column present"), vs, raw)?);
             }
             if has_trades {
                 trades_col.push(trades.expect("column present"));
@@ -602,6 +604,27 @@ mod tests {
         assert_eq!(year.to_candles()[1].volume, 9_876_543_210.5);
         assert!((year.to_candles()[0].volume - (322_791.8 * 1439.0 + 422.2)).abs() < 1e-4);
         assert_eq!(TickCandles::decode(&year.encode().unwrap()).unwrap(), year);
+    }
+
+    /// Bitget spot sends its turnover with twelve decimals, which a busy minute
+    /// of BTC has no room for: June to October 2025 were refused for it, as all
+    /// of Bybit's BTC and ETH perpetuals were for days like the second here.
+    #[test]
+    fn a_turnover_too_long_to_keep_gives_up_its_last_decimals() {
+        let t0 = parse_iso("2025-06-29").unwrap();
+        let bar = |t: i64, v: &'static str, q: &'static str| RawCandle { quote_volume: Some(q), taker_buy_volume: None, trades: None, ..raw(t, "108664", "108764.94", "108599", "108599.01", v) };
+        let minutes = TickCandles::from_raw(Interval::M1, &[bar(t0, "0.6830043456", "74221.260822983674"), bar(t0 + MINUTE, "152.75", "16613317.160248926947")]).unwrap();
+        // Coins keep every decimal; the turnover the eleven that fit.
+        assert_eq!((minutes.volume_scale, minutes.volume[0]), (10, 6_830_043_456));
+        assert_eq!((minutes.quote_scale, minutes.quote_volume.clone()), (11, Some(vec![7_422_126_082_298_367, 1_661_331_716_024_892_695])));
+
+        let days = TickCandles::from_raw(Interval::D1, &[bar(t0, "1", "1032719054.2020000219"), bar(t0 + 24 * HOUR, "6862276723495.58496094", "1.5")]).unwrap();
+        assert_eq!(days.to_candles()[0].quote_volume, Some(1_032_719_054.202));
+        assert_eq!(days.to_candles()[1].volume, 6_862_276_723_495.585);
+
+        // Past 64 bits with no decimals left to give is still no number.
+        assert!(matches!(TickCandles::from_raw(Interval::M1, &[bar(t0, "1", "99999999999999999999")]), Err(CodecError::BadNumber(_))));
+        assert!(matches!(TickCandles::from_raw(Interval::M1, &[bar(t0, "-1", "1")]), Err(CodecError::BadNumber(_))));
     }
 
     #[test]

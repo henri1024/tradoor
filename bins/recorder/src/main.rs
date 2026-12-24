@@ -3,7 +3,7 @@
 //! is rebuilt. A pass with nothing to do only stats files, so running it often
 //! is cheap.
 //!
-//! `tradoor-recorder --check` lists the stored markets that are not current.
+//! `tradoor-recorder --check` lists the markets that are not kept current.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -34,8 +34,9 @@ struct Args {
     /// Run one pass and exit.
     #[arg(long)]
     once: bool,
-    /// List every stored market that is not current and why, one a line, and
-    /// exit: 1 if there are any. Reads only; no exchange is asked.
+    /// List every market that is not kept current and why, one a line, and
+    /// exit: 1 if there are any. So too one whose backfill stored nothing.
+    /// Reads only; no exchange is asked.
     #[arg(long)]
     check: bool,
 }
@@ -43,7 +44,7 @@ struct Args {
 /// The stored markets that are not current, by what the recorder is told to keep.
 async fn stale(db: &Db, data: &DataDir) -> anyhow::Result<Vec<Stale>> {
     let tracked: Vec<_> = db.tracked_markets().await?.into_iter().map(|t| t.market).collect();
-    Ok(stale_markets(data, &tracked, now_ms())?)
+    Ok(stale_markets(data, &tracked, &db.failed_backfills().await?, now_ms())?)
 }
 
 #[tokio::main]
@@ -58,7 +59,7 @@ async fn main() -> anyhow::Result<()> {
         for s in &found {
             println!("{s}");
         }
-        println!("{} stored markets not current", found.len());
+        println!("{} markets not kept current", found.len());
         std::process::exit(i32::from(!found.is_empty()));
     }
     db.migrate().await?;

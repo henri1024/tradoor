@@ -4,6 +4,13 @@
 /// scale is the precision the number actually has. No exponent notation: no
 /// exchange sends it, and accepting it would hide a malformed field.
 pub fn parse_decimal(s: &str) -> Option<(i64, u8)> {
+    let (mantissa, scale) = parse_wide(s)?;
+    Some((i64::try_from(mantissa).ok()?, scale))
+}
+
+/// The same past 64 bits, for a turnover: Bitget's come with twelve decimals
+/// (`16613317.160248926947`), Bybit's old days with a float's noise.
+pub fn parse_wide(s: &str) -> Option<(i128, u8)> {
     let s = s.trim();
     let (negative, body) = match s.as_bytes().first()? {
         b'-' => (true, &s[1..]),
@@ -18,9 +25,9 @@ pub fn parse_decimal(s: &str) -> Option<(i64, u8)> {
     if frac.len() > 18 {
         return None;
     }
-    let mut mantissa: i64 = 0;
+    let mut mantissa: i128 = 0;
     for c in int.bytes().chain(frac.bytes()) {
-        mantissa = mantissa.checked_mul(10)?.checked_add(i64::from(c - b'0'))?;
+        mantissa = mantissa.checked_mul(10)?.checked_add(i128::from(c - b'0'))?;
     }
     Some((if negative { -mantissa } else { mantissa }, frac.len() as u8))
 }
@@ -55,6 +62,7 @@ mod tests {
         assert_eq!(parse_decimal("7"), Some((7, 0)));
         assert_eq!(parse_decimal(".5"), Some((5, 1)));
         assert_eq!(parse_decimal("1e5"), None);
+        assert_eq!((parse_decimal("16613317.160248926947"), parse_wide("16613317.160248926947")), (None, Some((16_613_317_160_248_926_947, 12))));
         assert_eq!(parse_decimal(""), None);
         assert_eq!(parse_decimal("99999999999999999999"), None);
     }

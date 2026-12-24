@@ -27,6 +27,8 @@ pub struct Stale {
     pub listed: bool,
     /// Months between its first minute and its last with no minute at all.
     pub missing: Vec<Period>,
+    /// What its last backfill failed with, where the recorder does not have it.
+    pub failed: Option<String>,
 }
 
 impl fmt::Display for Stale {
@@ -43,30 +45,37 @@ impl fmt::Display for Stale {
         if !self.missing.is_empty() {
             write!(f, ", months missing: {}", self.missing.iter().map(|m| m.name()).collect::<Vec<_>>().join(" "))?;
         }
+        if let Some(e) = &self.failed {
+            // Its start: a month's refusal repeats for every month there is.
+            write!(f, ", backfill failed: {}", e.chars().take(160).collect::<String>())?;
+        }
         Ok(())
     }
 }
 
-/// Every market with files, or on the recorder's list, that is not kept
-/// current: its newest minute is from before the last two closed days, or it is
-/// not on the list and so soon will be. A day is stored once it has closed, so
-/// yesterday's may still be on its way.
-pub fn stale_markets(data: &DataDir, tracked: &[MarketRef], now: i64) -> Result<Vec<Stale>, IngestError> {
+/// Every market with files, on the recorder's list or with a `failed` backfill
+/// that is not kept current: its newest minute is from before the last two
+/// closed days, or it is not on the list and so soon will be. A day is stored
+/// once it has closed, so yesterday's may still be on its way. A backfill that
+/// failed before it stored anything leaves no other trace than its run.
+pub fn stale_markets(data: &DataDir, tracked: &[MarketRef], failed: &[(MarketRef, String)], now: i64) -> Result<Vec<Stale>, IngestError> {
     let due = Interval::D1.align(now) - 2 * DAY;
     // Only what the recorder can keep: IHSG's days are the server's own.
     let mut markets: Vec<MarketRef> = data.markets()?.into_iter().filter(|m| kline_source(m.venue).is_some()).collect();
-    markets.extend(tracked.iter().filter(|t| !markets.contains(t)).cloned().collect::<Vec<_>>());
+    markets.extend(tracked.iter().chain(failed.iter().map(|(m, _)| m)).cloned());
     markets.sort();
+    markets.dedup();
     let mut out = Vec::new();
     for market in markets {
         let manifest = std::fs::read(data.manifest_path(&market)).ok().and_then(|b| serde_json::from_slice::<Manifest>(&b).ok());
         let is_tracked = tracked.contains(&market);
+        let failure = failed.iter().find(|(m, _)| !is_tracked && *m == market).map(|(_, e)| e.clone());
         let mut stored = Vec::new();
         for base in BASES {
             stored.push(data.periods(&market, base)?);
         }
         // An empty directory is nobody's market.
-        if manifest.is_none() && !is_tracked && stored.iter().all(Vec::is_empty) {
+        if manifest.is_none() && !is_tracked && failure.is_none() && stored.iter().all(Vec::is_empty) {
             continue;
         }
         let periods = &stored[0];
@@ -88,7 +97,7 @@ pub fn stale_markets(data: &DataDir, tracked: &[MarketRef], now: i64) -> Result<
                 month = next_month(month);
             }
         }
-        out.push(Stale { market, last, tracked: is_tracked, listed: manifest.is_some(), missing });
+        out.push(Stale { market, last, tracked: is_tracked, listed: manifest.is_some(), missing, failed: failure });
     }
     Ok(out)
 }
@@ -131,16 +140,18 @@ mod tests {
         store("htx-spot:BTCUSDT", &[], true);
 
         let tracked: Vec<MarketRef> = ["bitget-perp:BTCUSDT", "bitget-perp:ETHUSDT", "hashkey-spot:SOLUSDT", "bybit-perp:BTCUSDT"].into_iter().map(market).collect();
-        let found: Vec<String> = stale_markets(&data, &tracked, now).unwrap().iter().map(ToString::to_string).collect();
+        let failed = [("bybit-perp:ETHUSDT", "not a decimal number"), ("htx-spot:BTCUSDT", "no candle source"), ("bitget-perp:BTCUSDT", "2025-06: 429")].map(|(m, e)| (market(m), e.to_string()));
+        let found: Vec<String> = stale_markets(&data, &tracked, &failed, now).unwrap().iter().map(ToString::to_string).collect();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             found,
             [
                 "bybit-perp:BTCUSDT: no minutes, tracked, no manifest",
+                "bybit-perp:ETHUSDT: no minutes, not tracked, no manifest, backfill failed: not a decimal number",
                 "okx-perp:BTCUSDT: minutes to 2026-12-09, not tracked, months missing: 2026-01 2026-03 2026-04 2026-05 2026-06 2026-07 2026-08 2026-09",
                 "okx-perp:ETHUSDT: minutes to 2026-12-09, not tracked, no manifest",
                 "okx-perp:SOLUSDT: minutes to 2026-12-23, not tracked",
-                "htx-spot:BTCUSDT: no minutes, not tracked",
+                "htx-spot:BTCUSDT: no minutes, not tracked, backfill failed: no candle source",
                 "hashkey-spot:SOLUSDT: minutes to 2026-12-20, tracked",
             ]
         );

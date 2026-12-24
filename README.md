@@ -488,7 +488,7 @@ sudo nginx -t && sudo systemctl reload nginx
 sudo certbot --nginx -d tradoor.example.com
 ```
 
-`docker compose exec recorder tradoor-recorder --check` lists the stored markets that are not kept current.
+`docker compose exec recorder tradoor-recorder --check` lists the markets that are not kept current, and those whose backfill stored nothing.
 
 Migrations run when the server starts. To update, load a new image and run `docker compose up -d`. Without Docker, `deploy/systemd` runs the binaries directly.
 
