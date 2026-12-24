@@ -104,8 +104,10 @@ row.
    next older partition, or pages REST back, and every chart on it refolds.
    A chart of 15 minutes or shorter keeps an open world: it folds and holds
    only a window of the newest bars — 6,000, or back to the week's open if
-   more — and `needHistory` widens it 4,000 bars at a time, from bars the
-   series already has before any are fetched. Back at the newest, the window
+   more — and `needHistory` widens it by 4,000 bars, or by a quarter where that
+   is more, from bars the series already has before any are fetched: each time
+   works every bar held over again. Bars stored at the chart's own length are
+   taken as they stand, not folded (`unfolded`). Back at the newest, the window
    narrows again, so a bar closing on a minute chart panned months back costs
    what it does on one opened today. Such a chart also zooms out no further
    than 1,500 bars on screen: a frame costs what the bars shown cost, and at
@@ -804,7 +806,10 @@ chart's window after each drawn frame, on a port for each strip, and takes the
 chart where its strip is moved to. How far that goes is held to 138 days on 1m and 347
 on the longer minutes, or what the reader sets (`lib/minimap-days.ts`, at most 365
 and 730), as the engine works over every bar it holds each time one closes; 1h and
-above go back to the start.
+above go back to the start. A chart scrolled on past that by hand takes its strip
+with it (`beyond`): as long as before, the window in its middle again, half a strip
+of older history to its left to be pressed on, and what was seen still there coming
+forward.
 Older bars are read by one reader per chart, whose target a drag moves on; a read
 per step would each fetch a file more.
 

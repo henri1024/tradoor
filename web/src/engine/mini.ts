@@ -82,6 +82,12 @@ function reach({ timeframe }: MiniSlot, series: CandleSeries): number {
   return Math.max(series.exhausted ? (series.cols.time[0] ?? 0) : 0, Math.ceil((Date.now() - back) / 3.6e6) * 3.6e6);
 }
 
+/** How far back a move goes: there, or, the chart scrolled on past that by hand, half as far again beyond the oldest bar held, as its strip then stands (lib/minimap `beyond`). */
+function limit(slot: MiniSlot, series: CandleSeries): number {
+  const [usual, held] = [reach(slot, series), series.cols.time[0]!];
+  return held < usual ? held - (series.exhausted ? 0 : (Date.now() - usual) / 2) : usual;
+}
+
 /** After a frame of the chart, and at the end of a move. */
 function tell(slot: MiniSlot, done = false): void {
   if (!slot.series || !slot.candlesIn) return;
@@ -114,7 +120,7 @@ async function go(slot: MiniSlot, msg: Go, read = false): Promise<void> {
   if (move.due || !series || slot.replayAt !== null) return;
   const { to, from } = msg;
   const barMs = info(slot.timeframe).barMs;
-  const left = (move.aim = Math.max(reach(slot, series), from ?? to - ((e.edge_time() ?? 0) - (e.bar_time_at(0) ?? 0))));
+  const left = (move.aim = Math.max(limit(slot, series), from ?? to - ((e.edge_time() ?? 0) - (e.bar_time_at(0) ?? 0))));
   if (series.cols.time[0]! > left && !read) {
     move.due = { msg, gen };
     if (move.reading === series) return;
@@ -130,7 +136,7 @@ async function go(slot: MiniSlot, msg: Go, read = false): Promise<void> {
   // A quarter more than asked for: dragged on back, every step would have them all worked over again.
   const bars = (Date.now() - left) / barMs;
   if (bars + SPARE_BARS / 4 > slot.window) {
-    slot.window = Math.max(bars, Math.min(bars * 1.25, (Date.now() - reach(slot, series)) / barMs)) + SPARE_BARS;
+    slot.window = Math.max(bars, Math.min(bars * 1.25, (Date.now() - limit(slot, series)) / barMs)) + SPARE_BARS;
     slot.refold();
   }
   const zoom = e.bar_spacing();

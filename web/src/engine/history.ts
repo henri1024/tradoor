@@ -62,6 +62,18 @@ export function sliceCols(c: Cols, from: number, to: number = c.time.length): Co
   return out;
 }
 
+/**
+ * The closed ones of these bars, where they are of a chart's length already, as a minute chart's
+ * are: folding 200,000 of them into themselves takes the engine longer than all it works out of
+ * them. Null: to be folded. Seconds are, for theirs are written over as trades come.
+ */
+export function unfolded(c: Cols, barMs: number, now: number): Cols | null {
+  const { time } = c;
+  // Lengths that fill a day, whose bars open on their own multiples whatever the day (core `align`).
+  if (barMs < 60_000 || 864e5 % barMs || !time.every((t, i) => t % barMs === 0 && !(t <= time[i - 1]!))) return null;
+  return sliceCols(c, 0, lowerBound(time, now - barMs + 1));
+}
+
 /** First index whose time is at or after `t`. */
 export function lowerBound(times: Float64Array, t: number): number {
   let lo = 0;
@@ -464,7 +476,7 @@ export class Series {
     const before = this.cols.time.length;
     this.cols = joinCols(loaded, this.cols);
     // The oldest window coming back empty is the start of the market.
-    if (pages[pages.length - 1]!.cols.time.length === 0) this.exhausted = true;
+    if (pages.at(-1)!.cols.time.length === 0) this.exhausted = true;
     return this.cols.time.length - before;
   }
 

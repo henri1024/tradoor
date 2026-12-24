@@ -7,7 +7,8 @@
  * Run with `deno task test`; tsc skips this file (see tsconfig exclude).
  */
 import { assertEquals } from 'jsr:@std/assert@1';
-import { concatCols, emptyCols, getJson, openSeries, sameCols, Series } from './history.ts';
+import { concatCols, emptyCols, getJson, openSeries, sameCols, Series, unfolded, type Cols } from './history.ts';
+import { fold_candles, initSync } from '../wasm/pkg/tradoor_wasm.js';
 import { parseMarket } from '../lib/markets.ts';
 import { isBlocked, reached } from './reach.ts';
 
@@ -159,4 +160,38 @@ Deno.test('a series the exchange first answered with no bars is asked again, not
   } finally {
     globalThis.fetch = real;
   }
+});
+
+Deno.test('bars of the chart\'s own length pass as the engine would fold them, to the last figure; others are left to it', async () => {
+  initSync({ module: await Deno.readFile(new URL('../wasm/pkg/tradoor_wasm_bg.wasm', import.meta.url)) });
+  const lengths = { '1m': 1, '3m': 3, '5m': 5, '15m': 15, '30m': 30, '45m': 45, '1h': 60, '4h': 240, '8h': 480, '1d': 1_440 };
+  const start = Date.UTC(2026, 1, 27);
+  let seed = 7;
+  const random = () => (seed = (seed * 48_271) % 2_147_483_647) / 2_147_483_647;
+  // Two days' worth and a gap in them, some whose buyers the exchange does not say.
+  const bars = (step: number, n: number): Cols => {
+    const c = emptyCols();
+    const time = Array.from({ length: n }, (_, i) => start + (i + (i > n / 2 ? 7 : 0)) * step * MINUTE);
+    const of = (f: () => number) => Float64Array.from(time, f);
+    return { ...c, time: Float64Array.from(time), open: of(random), high: of(() => 2 + random()), low: of(() => -random()), close: of(random), volume: of(() => random() * 1e6), buy: of(() => (random() < 0.2 ? -1 : random())) };
+  };
+  const folded = (tf: string, c: Cols, now: number) => fold_candles(tf, c.time, c.open, c.high, c.low, c.close, c.volume, c.buy, now) as unknown as Cols;
+  for (const [tf, minutes] of Object.entries(lengths)) {
+    const c = bars(minutes, 300);
+    const last = c.time.at(-1)!;
+    // The last one closed long ago, closing now, a moment from closing; and the last two forming.
+    for (const now of [last + 1e9, last + minutes * MINUTE, last + minutes * MINUTE - 1, last - 1]) {
+      const got = unfolded(c, minutes * MINUTE, now);
+      assertEquals(got && sameCols(got, folded(tf, c, now)), true, `${tf} at ${now - last}`);
+    }
+    // Of shorter bars, or ones that do not open on its multiples, it makes others.
+    if (minutes > 1) assertEquals(unfolded(bars(1, 300), minutes * MINUTE, last + 1e9), null, `${tf} of minutes`);
+    assertEquals(unfolded({ ...c, time: c.time.map((t) => t + 1_000) }, minutes * MINUTE, last + 1e9), null, `${tf} a second late`);
+  }
+  const twice = bars(1, 3);
+  twice.time[1] = twice.time[0]!;
+  assertEquals(unfolded(twice, MINUTE, start + 1e9), null, 'one minute told of twice');
+  assertEquals(unfolded(bars(7, 300), 7 * MINUTE, start + 1e12), null, 'seven minutes, which start anew each day');
+  assertEquals(unfolded(bars(1 / 60, 300), 1_000, start + 1e12), null, 'seconds');
+  assertEquals(unfolded(emptyCols(), MINUTE, start)?.time.length, 0);
 });

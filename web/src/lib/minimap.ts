@@ -65,9 +65,22 @@ export function viewAt(whole: Span, ms: number, at: number): Span {
   return { from, to: from + ms };
 }
 
-/** Zoomed by `factor` (above 1: closer), to `least` at the closest, with the time under the pointer held there. */
-export function zoomed(whole: Span, view: Span, at: number, factor: number, least = MIN_VIEW): Span {
-  const ms = Math.max(Math.min(least, length(view)), length(view) / factor);
+/**
+ * The history the strip can stand in: `usual`, what a press takes the chart through, and once its
+ * reader has scrolled the chart on past that, half as much again beyond the oldest time seen (`past`):
+ * room for the window in the middle of the strip, and to be taken on back. What was seen stays in it
+ * as the chart comes forward again. Not before the market's `first`, though a window may stand partly there.
+ */
+export function beyond(usual: Span, first: number, past: number, window: Span): Span {
+  // A window at the end of it hangs over by a bar or so, and by an hour with each that passes.
+  const on = past < usual.from - length(window) / 2;
+  const from = Math.max(first, on ? past - length(usual) / 2 : Math.min(usual.from, past));
+  return { from: Math.min(from, window.from), to: Math.max(usual.to, window.to) };
+}
+
+/** Zoomed by `factor` (above 1: closer), to `least` at the closest and `most` at the widest, with the time under the pointer held there. */
+export function zoomed(whole: Span, view: Span, at: number, factor: number, least = MIN_VIEW, most = Number.POSITIVE_INFINITY): Span {
+  const ms = Math.min(Math.max(most, length(view)), Math.max(Math.min(least, length(view)), length(view) / factor));
   if (!(ms < length(whole))) return whole;
   const from = Math.min(whole.to - ms, Math.max(whole.from, at - ((at - view.from) / length(view)) * ms));
   return { from, to: from + ms };

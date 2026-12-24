@@ -13,7 +13,8 @@ import { same } from '../lib/same';
 import { errorText } from '../lib/error-text';
 import { PERP_MARKS, markIndex } from '../lib/mark-order';
 import { inBillions, parseMarket, ratioLegs, type MarketRef } from '../lib/markets';
-import { concatCols, emptyCols, formingRows, intervalMs, lowerBound, openSeries, rangeCols, readKept, sameCols, sliceCols, type CandleSeries, type Cols } from './history';
+import { KEYS } from './cols';
+import { concatCols, emptyCols, formingRows, intervalMs, lowerBound, openSeries, rangeCols, readKept, sameCols, sliceCols, unfolded, type CandleSeries, type Cols } from './history';
 import type { RatioSeries } from './ratio';
 import type { TradeSeries } from './seconds';
 import { lacksUtcOf, marketInterval } from './intervals';
@@ -48,7 +49,7 @@ const VIEW_SAVE_MS = 800;
  */
 const WINDOW_MAX_BAR_MS = 15 * 60_000;
 const WINDOW_BARS = 6_000;
-/** How far the window widens each time the reader nears its oldest bar. */
+/** How far the window widens each time the reader nears its oldest bar: this, or a quarter of it where that is more, as every bar in it is worked over again each time. */
 const WIDEN_BARS = 4_000;
 /** Bars back from now a new timeframe may open at, where the last was scrolled to: 138 days of minutes. */
 const MAX_STAY_BARS = 200_000;
@@ -146,17 +147,6 @@ const EMPTY = new Float64Array(0);
 /** The least time between formula runs within one forming bar. */
 const FORMULA_MS = 250;
 
-/** The closed bars' columns with the forming bar after them. */
-function withBar(k: FormulaBars, b: Bar): FormulaBars {
-  const add = (c: Float64Array, v: number): Float64Array => {
-    const out = new Float64Array(c.length + 1);
-    out.set(c);
-    out[c.length] = v;
-    return out;
-  };
-  // The forming bar's buyers come only as it closes: estimated until then.
-  return { time: add(k.time, b.time), open: add(k.open, b.open), high: add(k.high, b.high), low: add(k.low, b.low), close: add(k.close, b.close), volume: add(k.volume, b.volume), buy: add(k.buy ?? new Float64Array(k.time.length).fill(-1), -1) };
-}
 /** An alert line's style as the engine reads it: see `set_alerts`. */
 const DASHES: Record<string, number> = { solid: 1, dashed: 2, dotted: 3 };
 const rgba = (color: string | undefined): number => {
@@ -184,22 +174,14 @@ const taped = (s: CandleSeries | null): boolean => s?.source === 'trades' || s?.
 const wasmTf = (tf: string): string => (tradeBars(tf) ? '1s' : tf);
 const info = (tf: string): TfInfo => ({ ...(timeframe_info(wasmTf(tf)) as unknown as TfInfo), timeframe: tf });
 const bar_start = (tf: string, t: number): number => (tradeBars(tf) ? t : wasmBarStart(tf, t));
-type Col = Float64Array;
-const fold_candles = (tf: string, time: Col, open: Col, high: Col, low: Col, close: Col, volume: Col, buy: Col, now: number): object =>
-  tradeBars(tf) ? { time, open, high, low, close, volume, buy } : wasmFold(tf, time, open, high, low, close, volume, buy, now);
 type LiveFeedEngine = WasmFeed;
 const newFeed = (tf: string): LiveFeedEngine => new WasmFeed(wasmTf(tf));
 
 function barCols(bars: readonly Bar[]): Cols {
-  return {
-    time: Float64Array.from(bars, (b) => b.time),
-    open: Float64Array.from(bars, (b) => b.open),
-    high: Float64Array.from(bars, (b) => b.high),
-    low: Float64Array.from(bars, (b) => b.low),
-    close: Float64Array.from(bars, (b) => b.close),
-    volume: Float64Array.from(bars, (b) => b.volume),
-    buy: Float64Array.from(bars, (b) => b.buy ?? -1),
-  };
+  const out = emptyCols();
+  // None but the buyers may be missing: -1, not said.
+  for (const key of KEYS) out[key] = Float64Array.from(bars, (b) => b[key] ?? -1);
+  return out;
 }
 
 /** The decimals an instrument trades at, read off its recent prices. */
@@ -212,8 +194,12 @@ function precisionOf(c: Cols): number {
   return digits;
 }
 
-/** A series' bars folded to `tf`, as of now. */
-const foldNow = (tf: string, c: Cols): Cols => fold_candles(tf, c.time, c.open, c.high, c.low, c.close, c.volume, c.buy, Date.now()) as unknown as Cols;
+/** Bars as the engine takes them: a column each, in the order of KEYS. */
+const columnsOf = (c: Cols) => KEYS.map((key) => c[key]) as [Float64Array, Float64Array, Float64Array, Float64Array, Float64Array, Float64Array, Float64Array];
+
+/** A series' bars folded to `tf`, as of now; ones built from trades are the chart's own already. */
+const foldNow = (tf: string, c: Cols, now = Date.now()): Cols =>
+  tradeBars(tf) ? c : (unfolded(c, info(tf).barMs, now) ?? (wasmFold(tf, ...columnsOf(c), now) as unknown as Cols));
 
 /** Base bars needed for `bars` bars of `tf` from this series. */
 const baseBars = (series: CandleSeries, tf: TfInfo, bars: number): number =>
@@ -367,7 +353,7 @@ class Slot {
   private hiddenLayers = new Set<string>();
   /** Formulas the engine holds a run of, so a hidden one keeps its legend. */
   private formulasRan = new Set<string>();
-  private formulaBars: FormulaBars | null = null;
+  private formulaBars: Cols | null = null;
   /** The forming bar as the engine last had it, which formulas run over too. */
   private liveBar: Bar | null = null;
   /** When formulas last ran and how long they took: a tick within a bar runs them again after the longer of FORMULA_MS and four times that. */
@@ -591,7 +577,8 @@ class Slot {
     const n = closed.time.length;
     const b = this.liveBar;
     const live = b !== null && (n === 0 || b.time > closed.time[n - 1]!);
-    const bars = live ? withBar(closed, b) : closed;
+    // The forming bar's buyers come only as it closes: estimated until then.
+    const bars = live ? concatCols([closed, barCols([{ ...b, buy: -1 }])]) : closed;
     const start = performance.now();
     const others = this.others?.held.size ? this.others.columns(bars.time) : null;
     const [wanted, read] = [new Set<string>(), new Set<string>()];
@@ -694,7 +681,7 @@ class Slot {
     // A window's first bar moves as it widens and narrows: open interest keeps
     // to the first bar of the history behind it instead, and is not fetched again.
     const from = Number.isFinite(this.window) ? this.series?.cols.time : this.closed.time;
-    const first = from && from.length > 0 ? from[0]! : Number.NaN;
+    const first = from?.[0] ?? Number.NaN;
     let barMs = 0;
     try {
       barMs = info(this.timeframe).barMs;
@@ -940,7 +927,7 @@ class Slot {
         const high = Math.max(...rows.map((r) => r[2]!));
         const low = Math.min(...rows.map((r) => r[3]!));
         const volume = rows.reduce((sum, r) => sum + r[5]!, 0);
-        if (feed.apply_kline(start, rows[0]![1]!, high, low, rows[rows.length - 1]![4]!, volume, -1, false)) this.onLive(feed.bar() as Bar | null);
+        if (feed.apply_kline(start, rows[0]![1]!, high, low, rows.at(-1)![4]!, volume, -1, false)) this.onLive(feed.bar() as Bar | null);
       })
       .catch(() => undefined);
   }
@@ -965,8 +952,7 @@ class Slot {
   }
 
   private lastClosedTime(): number {
-    const t = this.closed.time;
-    return t.length > 0 ? t[t.length - 1]! : Number.NEGATIVE_INFINITY;
+    return this.closed.time.at(-1) ?? Number.NEGATIVE_INFINITY;
   }
 
   refold(): void {
@@ -980,7 +966,7 @@ class Slot {
     }
     const c = this.tail(series);
     const folded = foldNow(this.timeframe, c);
-    const last = folded.time.length > 0 ? folded.time[folded.time.length - 1]! : Number.NEGATIVE_INFINITY;
+    const last = folded.time.at(-1) ?? Number.NEGATIVE_INFINITY;
     this.foldedLast = last;
     // A ratio has no exchange's tick to keep to: its decimals come from its own
     // moves. Any other market's are read off its prices (-1).
@@ -1018,7 +1004,7 @@ class Slot {
     // Counted, not timed: across a gap in the bars a stretch of time holds
     // fewer, and widening by time could add none.
     const barMs = info(this.timeframe).barMs;
-    let from = n - (this.window + 1) * Math.max(1, Math.round(barMs / intervalMs(series.interval)));
+    let from = Math.floor(n - (this.window + 1) * Math.max(1, Math.round(barMs / intervalMs(series.interval))));
     if (from <= 0) return c;
     // From the first of a bar's base bars, so the oldest bar held is whole.
     while (from < n && Math.floor(c.time[from]! / barMs) === Math.floor(c.time[from - 1]! / barMs)) from += 1;
@@ -1076,7 +1062,7 @@ class Slot {
   private pushCandles(): void {
     const all = this.replayAt === null ? this.closed : sliceCols(this.closed, 0, this.replayEnd());
     const k = lastBars(all, this.window);
-    this.engine.set_candles(k.time, k.open, k.high, k.low, k.close, k.volume, k.buy);
+    this.engine.set_candles(...columnsOf(k));
     if (this.fresh) {
       // A market of its own opens at its own last bars, not where the one
       // before was scrolled to. None closed yet (a 36M bar on a young market)
@@ -1094,7 +1080,8 @@ class Slot {
     // so key levels read the daily bars it was folded from where there are any.
     let days = this.series?.interval === '1d' && info(this.timeframe).barMs > intervalMs('1d') ? this.series.cols : null;
     if (days && this.replayAt !== null) days = sliceCols(days, 0, lowerBound(days.time, this.replayAt));
-    this.engine.set_days(days?.time ?? EMPTY, days?.open ?? EMPTY, days?.high ?? EMPTY, days?.low ?? EMPTY, days?.close ?? EMPTY);
+    days ??= emptyCols();
+    this.engine.set_days(days.time, days.open, days.high, days.low, days.close);
     this.levels?.push();
     this.formulaBars = k;
     if (this.watching) this.postBars(k);
@@ -1105,7 +1092,7 @@ class Slot {
     this.runFormulas();
     this.metaDirty = true;
     if (this.live) this.setPrice(this.live.close);
-    else if (k.time.length > 0) this.setPrice(k.close[k.time.length - 1]!);
+    else if (k.time.length > 0) this.setPrice(k.close.at(-1)!);
   }
 
   private startLive(gen: number, tf: TfInfo): void {
@@ -1491,23 +1478,16 @@ class Slot {
   }
 
   private async loadOlder(): Promise<void> {
+    const { series } = this;
     // A replay has every bar folded: the window is only how many of them the engine is given.
-    if (this.replayAt !== null && this.replayEnd() > this.window) {
-      this.window += WIDEN_BARS;
-      this.pushCandles();
-      return;
-    }
+    const folded = this.replayAt !== null && this.replayEnd() > this.window;
     // Bars already held come into the window before any are fetched.
-    const held = this.series?.cols.time;
-    if (held && held.length > 0 && this.closed.time.length > 0 && held[0]! < this.closed.time[0]!) {
-      this.window += WIDEN_BARS;
-      this.refold();
-      return;
-    }
-    const series = this.series;
-    if (!series || series.exhausted) return;
-    if (Number.isFinite(this.window)) this.window += WIDEN_BARS;
-    await this.readOlder(series, () => series.older());
+    const held = series !== null && series.cols.time[0]! < this.closed.time[0]!;
+    if (!folded && !held && (series?.exhausted ?? true)) return;
+    this.window += Math.max(WIDEN_BARS, this.window / 4);
+    if (folded) this.pushCandles();
+    else if (held) this.refold();
+    else await this.readOlder(series!, () => series!.older());
   }
 
   /** The forming bar as trades last moved it, into the engine: before a picture, and from frames no oftener than LIVE_MS. */
@@ -1568,7 +1548,7 @@ async function hold(market: string, timeframe: string, bars: number): Promise<{ 
 
 const lastBars = (c: Cols, n: number): Cols => sliceCols(c, Math.max(0, c.time.length - n));
 /** Bars to hand the page: copies, whose buffers can be given away. */
-const copyBars = (k: FormulaBars) => ({ time: k.time.slice(), open: k.open.slice(), high: k.high.slice(), low: k.low.slice(), close: k.close.slice(), volume: k.volume.slice(), ...(k.buy ? { buy: k.buy.slice() } : {}) });
+const copyBars = (k: FormulaBars) => Object.fromEntries(Object.entries(k).map(([name, col]) => [name, col.slice()])) as unknown as FormulaBars;
 
 /** Source bars in one profile session. */
 const SESSION_BARS: Record<string, number> = { '1d': 24, '1w': 7, '1M': 31 };
@@ -1625,7 +1605,7 @@ const calls: Handlers = {
   },
   priceAt: ({ id, y }) => {
     const p = slots.get(id)?.engine.price_at(y);
-    return p !== undefined && Number.isFinite(p) ? p : null;
+    return Number.isFinite(p) ? p! : null;
   },
   values: valuesCall,
   daily: dailyCall,

@@ -1,5 +1,5 @@
 import { assert, assertAlmostEquals, assertEquals } from 'jsr:@std/assert';
-import { DAY, dateMarks, detailFor, dragged, firstFrom, followed, gripAt, HEIGHT, heightOf, heights, HOUR, leastFor, MIN_WINDOW, opensAt, readAll, readFor, spanWord, timeAt, timeframeFor, viewAt, windowBox, withDetail, xOf, zoomed } from './minimap.ts';
+import { beyond, DAY, dateMarks, detailFor, dragged, firstFrom, followed, gripAt, HEIGHT, heightOf, heights, HOUR, leastFor, MIN_WINDOW, opensAt, readAll, readFor, spanWord, timeAt, timeframeFor, viewAt, windowBox, withDetail, xOf, zoomed } from './minimap.ts';
 
 const whole = { from: 0, to: 2_600 * DAY };
 const span = (a: number, b: number) => ({ from: a * DAY, to: b * DAY });
@@ -35,6 +35,29 @@ Deno.test('the view follows the chart only once its window leaves it', () => {
   assert(followed(whole, last, span(2_599.8, 2_600)) === last);
   // What a minute chart goes back to moves on with the hours: a view at its start moves with it.
   assertEquals(followed(span(100, 238), span(99, 129), span(110, 111)), span(100, 130));
+});
+
+Deno.test('a chart scrolled on past where a press takes it has its window in the middle again, and loses nothing coming forward', () => {
+  const usual = span(1_862, 2_000);
+  // Before that, and at the very end of it by an hour or so, nothing changes but to show the window.
+  assertEquals(beyond(usual, 0, 1_900 * DAY, span(1_950, 1_951)), usual);
+  assertEquals(beyond(usual, 0, 1_861.9 * DAY, span(1_861.9, 1_862.9)), span(1_861.9, 2_000));
+  // Past it: half the strip more to stand in, so its window comes to the middle of one as long.
+  const at = span(1_840, 1_841);
+  const room = beyond(usual, 0, at.from, at);
+  assertEquals(room, span(1_840 - 69, 2_000));
+  const view = followed(room, usual, at);
+  assertEquals(view, span(1_840.5 - 69, 1_840.5 + 69));
+  // Forward again by ten days, and by thirty: the same strip.
+  for (const on of [10, 30]) assert(followed(beyond(usual, 0, at.from, span(1_840 + on, 1_841 + on)), view, span(1_840 + on, 1_841 + on)) === view);
+  // No older than the market, but for a window that hangs over its first day.
+  assertEquals(beyond(usual, 1_800 * DAY, at.from, at).from, 1_800 * DAY);
+  assertEquals(beyond(usual, 1_862 * DAY, 1_855 * DAY, span(1_870, 1_871)), usual);
+  assertEquals(beyond(usual, 1_862 * DAY, 1_861.8 * DAY, span(1_861.8, 1_862.8)).from, 1_861.8 * DAY);
+  // Scrolled out to its widest it stays as long as ever, and slides instead.
+  const widest = zoomed(room, view, 1_840 * DAY, 0.01, DAY, 138 * DAY);
+  assertAlmostEquals(widest.to - widest.from, 138 * DAY, 1);
+  assertEquals(zoomed(usual, span(1_900, 1_930), 1_910 * DAY, 0.01, DAY, 138 * DAY), usual);
 });
 
 Deno.test('the strip opens on what the chart\'s timeframe is read by, not on seven years of minutes', () => {
