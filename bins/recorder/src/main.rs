@@ -2,13 +2,16 @@
 //! minutes are stored, months and years roll up as they close, and the manifest
 //! is rebuilt. A pass with nothing to do only stats files, so running it often
 //! is cheap.
+//!
+//! `tradoor-recorder --check` lists the stored markets that are not current.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
-use tradoor_ingest::{Config, Ingest};
+use tradoor_core::Interval;
+use tradoor_ingest::{stale_markets, Config, Ingest, Stale};
 use tradoor_store::{now_ms, DataDir, Db};
 use tradoor_venues::binance;
 
@@ -31,6 +34,16 @@ struct Args {
     /// Run one pass and exit.
     #[arg(long)]
     once: bool,
+    /// List every stored market that is not current and why, one a line, and
+    /// exit: 1 if there are any. Reads only; no exchange is asked.
+    #[arg(long)]
+    check: bool,
+}
+
+/// The stored markets that are not current, by what the recorder is told to keep.
+async fn stale(db: &Db, data: &DataDir) -> anyhow::Result<Vec<Stale>> {
+    let tracked: Vec<_> = db.tracked_markets().await?.into_iter().map(|t| t.market).collect();
+    Ok(stale_markets(data, &tracked, now_ms())?)
 }
 
 #[tokio::main]
@@ -40,6 +53,14 @@ async fn main() -> anyhow::Result<()> {
     tradoor_limits::init(tradoor_limits::Role::Recorder);
     let args = Args::parse();
     let mut db = Db::connect(&args.database_url).await.context("connecting to Postgres")?;
+    if args.check {
+        let found = stale(&db, &DataDir::new(&args.data_dir)).await?;
+        for s in &found {
+            println!("{s}");
+        }
+        println!("{} stored markets not current", found.len());
+        std::process::exit(i32::from(!found.is_empty()));
+    }
     db.migrate().await?;
     let ingest = Ingest::new(DataDir::new(&args.data_dir), Config { binance_spot_rest: args.binance_spot_rest.clone(), catalog: args.catalog.clone(), ..Config::default() })?;
 
@@ -47,6 +68,7 @@ async fn main() -> anyhow::Result<()> {
     // stop at once, mid-pass too: files are written under a temporary name and
     // renamed, and the next start picks the pass up again.
     let passes = async {
+        let mut told = 0;
         loop {
             for tracked in db.tracked_markets().await? {
                 let id = db.start_run("recorder", Some(&tracked.market)).await?;
@@ -57,6 +79,16 @@ async fn main() -> anyhow::Result<()> {
                     tracing::error!(market = %tracked.market, error = %e, "sync failed");
                 }
                 db.finish_run(id, result.is_ok(), stats, result.err().map(|e| e.to_string())).await?;
+            }
+            // Once a day: a market nobody handed over fails nothing here, it only
+            // falls behind, and its chart with it (seven did, 2026-12-10).
+            let today = Interval::D1.align(now_ms());
+            if told != today {
+                told = today;
+                match stale(&db, ingest.data()).await {
+                    Ok(found) => found.iter().for_each(|s| tracing::warn!("not current: {s}")),
+                    Err(e) => tracing::warn!(error = %e, "could not check which markets are current"),
+                }
             }
             if args.once {
                 return Ok(());

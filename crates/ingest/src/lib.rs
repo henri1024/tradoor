@@ -7,6 +7,8 @@
 //! separately, so the three bases cannot disagree with each other.
 #![forbid(unsafe_code)]
 
+mod stale;
+
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Mutex;
@@ -19,6 +21,8 @@ use tradoor_store::{DataDir, Db};
 use tradoor_venues::kline::to_ticks;
 use tradoor_venues::source::{kline_source, native_name, served_since, Keeps, Request};
 use tradoor_venues::{binance, gate, Exchange, MarketRef, OwnedKline, Venue};
+
+pub use stale::{stale_markets, Stale};
 
 const MINUTE: i64 = 60_000;
 
@@ -219,6 +223,17 @@ impl Ingest {
 
     pub fn data(&self) -> &DataDir {
         &self.data
+    }
+
+    /// Whether a backfilled market goes to the recorder after `result`: also
+    /// when it failed, if anything of it is stored. Charts read what is stored
+    /// whether or not the backfill finished, and only the recorder adds the days
+    /// since and asks again for what was refused.
+    pub fn hands_over(&self, market: &MarketRef, result: &Result<SyncStats, IngestError>) -> bool {
+        match result {
+            Ok(_) | Err(IngestError::Periods(_)) => true,
+            Err(_) => tradoor_store::BASES.iter().any(|&base| self.data.periods(market, base).is_ok_and(|p| !p.is_empty())),
+        }
     }
 
     /// GET within this process's share of the exchange (tradoor_limits), with
@@ -887,6 +902,21 @@ mod tests {
         assert_eq!(ingest.waiting(key, 59 * MINUTE), Some(2));
         ingest.settle(key, false, 60 * MINUTE);
         assert_eq!(ingest.waiting(key, 60 * MINUTE), None);
+    }
+
+    #[test]
+    fn a_failed_backfill_with_bars_stored_still_goes_to_the_recorder() {
+        let dir = std::env::temp_dir().join(format!("tradoor-ingest-handover-{}", std::process::id()));
+        let ingest = Ingest::new(DataDir::new(&dir), Config::default()).unwrap();
+        let market = MarketRef::parse("okx-perp:ETHUSDT").unwrap();
+        let broken = || Err(IngestError::Codec(tradoor_codec::CodecError::Truncated));
+        assert!(ingest.hands_over(&market, &Ok(SyncStats::default())));
+        assert!(ingest.hands_over(&market, &Err(IngestError::Periods("2026-01: refused".into()))));
+        assert!(!ingest.hands_over(&market, &broken()), "nothing of it stored: nothing to keep current");
+        let day = Period::Day(2026, 12, 9);
+        ingest.data.write(&market, Interval::M1, day, &minutes(&[day.start() / MINUTE])).unwrap();
+        assert!(ingest.hands_over(&market, &broken()), "its minutes are stored and charts read them");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn hours(from: i64, n: i64, price: i64) -> TickCandles {

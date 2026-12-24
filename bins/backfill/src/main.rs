@@ -99,8 +99,8 @@ async fn main() -> anyhow::Result<()> {
 
     // A market goes to the recorder once its years are written, not before: the
     // recorder would otherwise read the same years alongside. One that fails is
-    // reported and the rest go on; one whose only failures are some periods the
-    // exchange refused goes to the recorder too, which asks for them again.
+    // reported and the rest go on; it goes to the recorder too if anything of it
+    // is stored, which asks again for what was refused (`Ingest::hands_over`).
     let mut failed = Vec::new();
     for market in &markets {
         let run = match db.as_ref() {
@@ -113,17 +113,14 @@ async fn main() -> anyhow::Result<()> {
             let stats = result.as_ref().map(|s| serde_json::to_value(s).unwrap_or_default()).unwrap_or_default();
             db.finish_run(id, result.is_ok(), stats, result.as_ref().err().map(ToString::to_string)).await?;
         }
+        if let (true, Some(db)) = (args.track && ingest.hands_over(market, &result), db.as_ref()) {
+            db.track(market, from).await?;
+        }
         match result {
             Ok(stats) => {
-                if let (true, Some(db)) = (args.track, db.as_ref()) {
-                    db.track(market, from).await?;
-                }
                 tracing::info!(%market, elapsed = ?started.elapsed(), ?stats, "backfill finished");
             }
             Err(e) => {
-                if let (true, Some(db), tradoor_ingest::IngestError::Periods(_)) = (args.track, db.as_ref(), &e) {
-                    db.track(market, from).await?;
-                }
                 tracing::error!(%market, error = %e, "backfill failed, moving on");
                 failed.push(market.to_string());
             }
