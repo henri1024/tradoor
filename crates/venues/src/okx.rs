@@ -10,7 +10,7 @@ use serde_json::Value;
 use tradoor_core::Interval;
 
 use crate::catalog::{change, num, product, tick_decimals, tradfi_class, unique, Product};
-use crate::kline::OwnedKline;
+use crate::kline::{settled, OwnedKline};
 use crate::{shape, Kind, Venue, VenueError};
 
 pub const REST: &str = "https://www.okx.com";
@@ -83,7 +83,7 @@ pub fn parse_klines(venue: Venue, body: &str) -> Result<Vec<OwnedKline>, VenueEr
         .map(|row| {
             let a = row.as_array().filter(|a| a.len() >= 8).ok_or_else(|| shape("okx candle row"))?;
             let s = |i: usize| a[i].as_str().map(str::to_string).ok_or_else(|| shape(format!("okx candle field {i}")));
-            Ok(OwnedKline { open_time: s(0)?.parse().map_err(|_| shape("okx candle time"))?, open: s(1)?, high: s(2)?, low: s(3)?, close: s(4)?, volume: s(volume)?, quote_volume: s(7).ok(), taker_buy_volume: None, trades: None })
+            Ok(OwnedKline { open_time: s(0)?.parse().map_err(|_| shape("okx candle time"))?, open: s(1)?, high: s(2)?, low: s(3)?, close: s(4)?, volume: settled(s(volume)?), quote_volume: s(7).ok().map(settled), taker_buy_volume: None, trades: None })
         })
         .collect::<Result<Vec<_>, VenueError>>()?;
     out.sort_by_key(|k| k.open_time);
@@ -239,6 +239,9 @@ mod tests {
         assert_eq!(k.iter().map(|k| k.open_time).collect::<Vec<_>>(), [1796368500000], "the unconfirmed bar is left out");
         assert_eq!((k[0].volume.as_str(), k[0].quote_volume.as_deref()), ("2794.8954", Some("143214032.69195")));
         assert_eq!(parse_klines(Venue::OkxSpot, body).unwrap()[0].volume, "279489.54");
+        // ETH-USDT-SWAP's minute of 2022-10-09 02:29, as OKX still sends it.
+        let noisy = body.replace("2794.8954", "422.2000000000002");
+        assert_eq!(parse_klines(Venue::OkxPerp, &noisy).unwrap()[0].volume, "422.2");
         assert!(klines_url("BTC-USDT", Interval::M15, None, 3).unwrap().contains("/market/candles?"), "the latest from the live table");
         assert!(matches!(parse_klines(Venue::OkxSpot, r#"{"code":"51001","msg":"Instrument ID does not exist","data":[]}"#), Err(VenueError::Api { code: 51001, .. })));
         assert_eq!(klines_url("BTC-USDT-SWAP", Interval::H4, Some(99), 500).unwrap(), "https://www.okx.com/api/v5/market/history-candles?instId=BTC-USDT-SWAP&bar=4H&limit=100&after=100");

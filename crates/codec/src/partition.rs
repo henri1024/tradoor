@@ -95,6 +95,28 @@ fn interval_from(code: u8) -> Result<Interval, CodecError> {
     Interval::ALL.get(usize::from(code)).copied().ok_or(CodecError::UnknownInterval(code))
 }
 
+/// A volume of `from` decimals at `to` of them, rounded where that is fewer;
+/// `None` past the 63 bits it is read back in.
+fn volume_at(v: u128, from: u8, to: u8) -> Option<u64> {
+    let by = 10u128.checked_pow(u32::from(from.abs_diff(to)))?;
+    let v = if to >= from { v.checked_mul(by)? } else { (v + by / 2) / by };
+    i64::try_from(v).ok().map(|v| v as u64)
+}
+
+/// The finest scale all of `volumes`, each with its own, fit in together: the
+/// deepest of theirs, but for the last decimals of a volume too large for it.
+fn finest(volumes: impl Iterator<Item = (u128, u8)>) -> u8 {
+    let mut largest = Vec::<(u8, u128)>::new();
+    for (v, scale) in volumes {
+        match largest.iter_mut().find(|(s, _)| *s == scale) {
+            Some((_, most)) => *most = v.max(*most),
+            None => largest.push((scale, v)),
+        }
+    }
+    let deepest = largest.iter().map(|&(s, _)| s).max().unwrap_or(0);
+    (0..=deepest).rev().find(|&to| largest.iter().all(|&(from, v)| volume_at(v, from, to).is_some())).unwrap_or(0)
+}
+
 fn month_index(ts: i64) -> i64 {
     let c = civil(ts);
     c.year * 12 + i64::from(c.month0)
@@ -318,7 +340,7 @@ impl TickCandles {
     fn rescaled(&self, price_scale: u8, volume_scale: u8, quote_scale: u8) -> Result<Self, CodecError> {
         let bad = || CodecError::BadNumber("value overflows when rescaled".to_string());
         let p = |v: &[i64]| v.iter().map(|&x| rescale(x, self.price_scale, price_scale).ok_or_else(bad)).collect::<Result<Vec<_>, _>>();
-        let u = |v: &[u64], from: u8, to: u8| v.iter().map(|&x| rescale(x as i64, from, to).map(|y| y as u64).ok_or_else(bad)).collect::<Result<Vec<_>, _>>();
+        let u = |v: &[u64], from: u8, to: u8| v.iter().map(|&x| volume_at(x.into(), from, to).ok_or_else(bad)).collect::<Result<Vec<_>, _>>();
         Ok(Self {
             interval: self.interval,
             price_scale,
@@ -336,6 +358,12 @@ impl TickCandles {
         })
     }
 
+    /// The largest volume held (taker volume shares its scale), and the largest quote volume.
+    fn largest(&self) -> (u64, u64) {
+        let max = |v: Option<&Vec<u64>>| v.and_then(|v| v.iter().max()).copied().unwrap_or(0);
+        (max(Some(&self.volume)).max(max(self.taker_buy_volume.as_ref())), max(self.quote_volume.as_ref()))
+    }
+
     /// Combine partitions of one interval into one, ordered by time. Where two
     /// carry the same bar the LATER part wins — a fresh fetch replaces a stale one.
     pub fn merge(parts: &[TickCandles]) -> Result<Option<Self>, CodecError> {
@@ -344,8 +372,8 @@ impl TickCandles {
             return Err(CodecError::MixedIntervals);
         }
         let ps = parts.iter().map(|p| p.price_scale).max().unwrap_or(0);
-        let vs = parts.iter().map(|p| p.volume_scale).max().unwrap_or(0);
-        let qs = parts.iter().map(|p| p.quote_scale).max().unwrap_or(0);
+        let vs = finest(parts.iter().map(|p| (p.largest().0.into(), p.volume_scale)));
+        let qs = finest(parts.iter().map(|p| (p.largest().1.into(), p.quote_scale)));
         let scaled: Vec<Self> = parts.iter().map(|p| p.rescaled(ps, vs, qs)).collect::<Result<_, _>>()?;
 
         let mut rows: Vec<(i64, usize, usize)> = scaled.iter().enumerate().flat_map(|(p, part)| part.open_time.iter().enumerate().map(move |(i, &t)| (t, p, i))).collect();
@@ -412,21 +440,23 @@ impl TickCandles {
     /// close, summed volumes. Every bucket that has any bar is returned; whether
     /// a bucket is complete is the caller's question.
     pub fn aggregate(&self, to: Interval) -> Self {
-        let mut out = Self { interval: to, price_scale: self.price_scale, volume_scale: self.volume_scale, quote_scale: self.quote_scale, ..Self::empty(to) };
-        let (mut quote, mut taker, mut trades) = (Vec::new(), Vec::new(), Vec::new());
+        let mut out = Self { interval: to, price_scale: self.price_scale, ..Self::empty(to) };
+        // Summed wider than they are kept: one minute of float noise (OKX's
+        // 13 decimals) sets the whole month's scale, and an hour of it is past 64 bits.
+        let (mut volume, mut quote, mut taker, mut trades) = (Vec::<u128>::new(), Vec::<u128>::new(), Vec::<u128>::new(), Vec::new());
         for i in 0..self.len() {
             let bucket = to.align(self.open_time[i]);
             if out.open_time.last() == Some(&bucket) {
-                let k = out.len() - 1;
+                let k = out.open_time.len() - 1;
                 out.high[k] = out.high[k].max(self.high[i]);
                 out.low[k] = out.low[k].min(self.low[i]);
                 out.close[k] = self.close[i];
-                out.volume[k] += self.volume[i];
+                volume[k] += u128::from(self.volume[i]);
                 if let Some(q) = &self.quote_volume {
-                    quote[k] += q[i];
+                    quote[k] += u128::from(q[i]);
                 }
                 if let Some(v) = &self.taker_buy_volume {
-                    taker[k] += v[i];
+                    taker[k] += u128::from(v[i]);
                 }
                 if let Some(v) = &self.trades {
                     trades[k] += v[i];
@@ -437,20 +467,24 @@ impl TickCandles {
                 out.high.push(self.high[i]);
                 out.low.push(self.low[i]);
                 out.close.push(self.close[i]);
-                out.volume.push(self.volume[i]);
+                volume.push(self.volume[i].into());
                 if let Some(q) = &self.quote_volume {
-                    quote.push(q[i]);
+                    quote.push(q[i].into());
                 }
                 if let Some(v) = &self.taker_buy_volume {
-                    taker.push(v[i]);
+                    taker.push(v[i].into());
                 }
                 if let Some(v) = &self.trades {
                     trades.push(v[i]);
                 }
             }
         }
-        out.quote_volume = self.quote_volume.is_some().then_some(quote);
-        out.taker_buy_volume = self.taker_buy_volume.is_some().then_some(taker);
+        out.volume_scale = finest(volume.iter().chain(&taker).map(|&v| (v, self.volume_scale)));
+        out.quote_scale = finest(quote.iter().map(|&v| (v, self.quote_scale)));
+        let ticks = |v: Vec<u128>, from: u8, to: u8| v.into_iter().map(|x| volume_at(x, from, to).unwrap_or(i64::MAX as u64)).collect::<Vec<u64>>();
+        out.volume = ticks(volume, self.volume_scale, out.volume_scale);
+        out.quote_volume = self.quote_volume.is_some().then(|| ticks(quote, self.quote_scale, out.quote_scale));
+        out.taker_buy_volume = self.taker_buy_volume.is_some().then(|| ticks(taker, self.volume_scale, out.volume_scale));
         out.trades = self.trades.is_some().then_some(trades);
         out
     }
@@ -542,6 +576,32 @@ mod tests {
         assert_eq!(m.to_candles()[1].close, 2.125);
         // Volume shares its scale with taker volume ("0.25"), so 1 is stored as 100.
         assert_eq!(m.to_candles().iter().map(|c| c.volume).collect::<Vec<_>>(), [1.0, 2.0, 3.0]);
+    }
+
+    /// okx-perp:ETHUSDT's October 2022: one minute of 44,640 sent as
+    /// `422.2000000000002` keeps the month at 13 decimals, and its hours and
+    /// days, then the year's, no longer fit 64 bits there.
+    #[test]
+    fn one_minute_of_float_noise_does_not_stop_a_roll_up() {
+        let t0 = parse_iso("2022-10-09").unwrap();
+        let volume = |i: i64| if i == 149 { "422.2000000000002" } else { "322791.8" };
+        let bar = |t: i64, v: &'static str| RawCandle { quote_volume: None, taker_buy_volume: None, trades: None, ..raw(t, "1300", "1310", "1290", "1305", v) };
+        let rows: Vec<RawCandle> = (0..1440).map(|i| bar(t0 + i * MINUTE, volume(i))).collect();
+        let october = TickCandles::from_raw(Interval::M1, &rows).unwrap();
+        assert_eq!(october.volume_scale, 13);
+
+        let hours = october.aggregate(Interval::H1);
+        assert_eq!(hours.to_candles()[0].volume, 322_791.8 * 60.0);
+        assert!((hours.to_candles()[2].volume - (322_791.8 * 59.0 + 422.2)).abs() < 1e-6);
+        let days = october.aggregate(Interval::D1);
+        assert!((days.to_candles()[0].volume - (322_791.8 * 1439.0 + 422.2)).abs() < 1e-4);
+
+        // Beside a clean month of larger volumes, as a year's file has them.
+        let november = TickCandles::from_raw(Interval::D1, &[bar(t0 + 30 * 86_400_000, "9876543210.5")]).unwrap();
+        let year = TickCandles::merge(&[days, november]).unwrap().unwrap();
+        assert_eq!(year.to_candles()[1].volume, 9_876_543_210.5);
+        assert!((year.to_candles()[0].volume - (322_791.8 * 1439.0 + 422.2)).abs() < 1e-4);
+        assert_eq!(TickCandles::decode(&year.encode().unwrap()).unwrap(), year);
     }
 
     #[test]

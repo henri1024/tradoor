@@ -55,6 +55,16 @@ pub fn rounded(text: &str) -> Option<String> {
     Some(fixed.trim_end_matches('0').trim_end_matches('.').to_string())
 }
 
+/// Decimal text as the exchange sent it, but to eight decimals where it has
+/// more: OKX writes a few of its old minutes with a float's noise
+/// (`422.2000000000002`). Text of eight or fewer is left alone.
+pub fn settled(text: String) -> String {
+    match text.split_once('.') {
+        Some((_, decimals)) if decimals.len() > 8 => rounded(&text).unwrap_or(text),
+        _ => text,
+    }
+}
+
 /// A number an exchange sent as text or as a JSON number.
 pub fn float(v: &serde_json::Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_str()?.trim().parse().ok())
