@@ -174,3 +174,9 @@ export function heights(least: number, most: number): (price: number) => number 
   const [a, b] = [f(least), f(most)];
   return (price) => (b > a ? (f(price) - a) / (b - a) : 0.5);
 }
+
+/** How tall a strip stands until it is dragged, and the least and most it can be. */
+export const HEIGHT = 37;
+const HEIGHTS = [28, 200] as const;
+/** A height that may be: as dragged or as kept, the usual one where it is no number. */
+export const heightOf = (px: number): number => (Number.isFinite(px) ? Math.min(HEIGHTS[1], Math.max(HEIGHTS[0], Math.round(px))) : HEIGHT);

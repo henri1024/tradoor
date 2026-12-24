@@ -1,5 +1,5 @@
 import { assert, assertAlmostEquals, assertEquals } from 'jsr:@std/assert';
-import { DAY, dateMarks, detailFor, dragged, firstFrom, followed, gripAt, heights, MIN_WINDOW, opensAt, timeAt, timeframeFor, viewAt, windowBox, withDetail, xOf, zoomed } from './minimap.ts';
+import { DAY, dateMarks, detailFor, dragged, firstFrom, followed, gripAt, HEIGHT, heightOf, heights, MIN_WINDOW, opensAt, timeAt, timeframeFor, viewAt, windowBox, withDetail, xOf, zoomed } from './minimap.ts';
 
 const whole = { from: 0, to: 2_600 * DAY };
 const span = (a: number, b: number) => ({ from: a * DAY, to: b * DAY });
@@ -100,4 +100,9 @@ Deno.test('prices stand by their logarithm, and by themselves at or under zero',
   assertAlmostEquals(heights(-1, 1)(0), 0.5);
   assertEquals(heights(5, 5)(5), 0.5);
   assertAlmostEquals(timeAt(whole, 1_000, xOf(whole, 1_000, 5 * DAY)), 5 * DAY);
+});
+
+Deno.test('a strip dragged stays between its least and its most, and one kept as no number is the usual height', () => {
+  assertEquals([heightOf(60.4), heightOf(-300), heightOf(9999)], [60, 28, 200]);
+  assertEquals(heightOf(Number('x')), HEIGHT);
 });

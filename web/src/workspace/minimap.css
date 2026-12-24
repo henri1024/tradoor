@@ -1,11 +1,16 @@
-/* The minimap: a row along the workspace's foot, or what a dock at the bottom leaves of its own. */
-.workspace:has(> .mini):not(:has(> .dock.bottom:not(.empty))) { padding-bottom: 40px; }
-.mini { position: absolute; z-index: 34; right: 0; bottom: 0; display: flex; align-items: center; gap: 6px; height: 37px; padding: 0 3px 0 8px; border-top: 1px solid var(--border); background: var(--surface); }
-.workspace:has(> .mini) > .dock.bottom:not(.empty) { right: auto; max-width: 50%; }
-.workspace:has(> .mini) > .dock:not(.bottom) { bottom: 37px; }
-.workspace:has(> .mini) > .dock-fly:not(.bottom) { bottom: 40px; }
+/* The minimap: a row along the workspace's foot, or what a dock at the bottom leaves of its own. As tall as
+   dragged (`--mini`, Minimap.tsx), though never most of a small window; the dock's rail beside it as tall as it. */
+.workspace { --mini-h: min(var(--mini, 37px), 40vh); }
+.workspace:has(> .mini):has(> .dock.bottom:not(.empty)) { --mini-h: max(37px, min(var(--mini, 37px), 40vh)); padding-bottom: calc(var(--mini-h) + 3px + var(--dock-room, 0px)); }
+.workspace:has(> .mini):not(:has(> .dock.bottom:not(.empty))) { padding-bottom: calc(var(--mini-h) + 3px); }
+.mini { position: absolute; z-index: 34; right: 0; bottom: 0; display: flex; align-items: center; gap: 6px; height: var(--mini-h); padding: 0 3px 0 8px; border-top: 1px solid var(--border); background: var(--surface); }
+.mini-size { position: absolute; z-index: 2; top: -3px; left: 0; right: 0; height: 6px; cursor: ns-resize; touch-action: none; }
+.mini-size:hover, .mini-size:active { background: color-mix(in oklab, var(--primary) 30%, transparent); }
+.workspace:has(> .mini) > .dock.bottom:not(.empty) { right: auto; max-width: 50%; height: var(--mini-h); }
+.workspace:has(> .mini) > .dock:not(.bottom) { bottom: var(--mini-h); }
+.workspace:has(> .mini) > .dock-fly { bottom: calc(var(--mini-h) + 3px); }
 /* Under a chart of its own: a row of its panel. */
-.mini.under { position: relative; z-index: auto; flex: none; gap: 4px; padding-left: 4px; }
+.mini.under { position: relative; z-index: auto; flex: none; gap: 4px; max-height: 40%; padding-left: 4px; }
 .mini-name, .mini-span { display: inline-flex; flex: none; align-items: center; justify-content: center; font-size: .6875rem; }
 .mini-name { font-weight: 700; }
 .mini-span { min-width: 34px; height: 20px; padding: 0 6px; border: 1px solid var(--border); border-radius: 3px; color: var(--muted); font-size: .625rem; }

@@ -781,7 +781,8 @@ again at once.
 
 **The minimap** (`workspace/Minimap.tsx`, its sums in `lib/minimap.ts`) is a strip
 along the foot with the history of the chart in use and the stretch it shows lit
-on it, or under each chart whose own button asks for one. It goes back as far as the chart can be
+on it, or under each chart whose own button asks for one, as tall as its top edge
+is dragged. It goes back as far as the chart can be
 taken at its timeframe and opens on 43,200 of its bars (a month of 1m): on seven
 years a minute chart's window is a hair at the right edge. Its line is the
 market's daily bars, read whole and in finer ones for a short stretch, never the

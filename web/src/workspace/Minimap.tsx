@@ -3,7 +3,7 @@
  * workspace, with the stretch the chart shows lit on it. A press beside that
  * window takes the chart there, a drag moves it, its edges widen or narrow it.
  * It stands beside a dock at the bottom, else in a row of its own, or under
- * each chart given one.
+ * each chart given one, as tall as its top edge is dragged.
  *
  * It goes back as far as the chart can be taken at its timeframe, and opens on
  * some forty thousand of its bars. The line is the market's days, read whole
@@ -21,11 +21,11 @@ import { marketPrice, roughDecimals } from '../lib/format';
 import { tl } from '../lib/i18n';
 import { Icon } from '../lib/icons';
 import { symbolOf } from '../lib/markets';
-import { DAY, dateMarks, detailFor, dragged, firstFrom, followed, gripAt, heights, MIN_BARS, opensAt, SPANS, timeAt, timeframeFor, viewAt, windowBox, withDetail, xOf, zoomed, type Grip, type Line, type Span } from '../lib/minimap';
+import { DAY, dateMarks, detailFor, dragged, firstFrom, followed, gripAt, HEIGHT, heightOf, heights, MIN_BARS, opensAt, SPANS, timeAt, timeframeFor, viewAt, windowBox, withDetail, xOf, zoomed, type Grip, type Line, type Span } from '../lib/minimap';
 import { isTradeBars, tfLabel, tfMs } from '../lib/timeframes';
 import { formatDateTime } from '../lib/timezone';
 import { watchPixels } from '../lib/pixel-size';
-import { readJson, writePref } from '../lib/prefs';
+import { readJson, readPref, writePref } from '../lib/prefs';
 import { palette, type Palette } from '../panels/flow-canvas';
 import { dockRail } from './dock';
 import { tabsOf, type ChartPanelState } from './model';
@@ -40,10 +40,36 @@ const DETAIL_MS = 400;
 
 const lineOf = (b: { time: ArrayLike<number>; close: ArrayLike<number> }): Line => ({ time: Float64Array.from(b.time), close: Float64Array.from(b.close) });
 
+/** Finer bars as they were last read, by market and length: for another strip of the same market, and for one shown again. */
+const finer = new Map<string, { span: Span; line: Promise<Line | null> }>();
+const covers = (a: Span, b: Span): boolean => a.from <= b.from && a.to >= b.to;
+function readFiner(market: string, bars: string, span: Span) {
+  const key = `${market} ${bars}`;
+  const kept = finer.get(key);
+  if (kept && covers(kept.span, span)) return kept;
+  const line = call('lowerBars', { market, interval: bars, barMs: Math.ceil(span.to - span.from), times: [Math.floor(span.from)] }).then(
+    ([got]) => (got?.time.length ? lineOf(got) : null),
+    () => null,
+  );
+  const read = { span, line };
+  finer.delete(key);
+  finer.set(key, read);
+  if (finer.size > 8) finer.delete(finer.keys().next().value!);
+  // Not answered: asked again the next time.
+  void line.then((l) => !l && finer.get(key) === read && finer.delete(key));
+  return read;
+}
+
 /** How much of the history was last asked for by hand, by timeframe; kept by this browser. */
 const chosen = (readJson('minimap-spans') ?? {}) as Record<string, number>;
 /** All there is, however long that grows. */
 const ALL = 1e15;
+
+/** How tall they stand, all alike, by this browser: minimap.css has the workspace make room for it. */
+let height = 0;
+const stand = (px: number) => document.documentElement.style.setProperty('--mini', `${(height = heightOf(px))}px`);
+stand(Number(readPref('minimap-height') ?? HEIGHT));
+const keepHeight = () => writePref('minimap-height', String(height));
 
 /** Each has a number, for the engine to tell them apart. */
 let count = 0;
@@ -199,12 +225,17 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
     const bars = s && detailFor(s);
     if (!m || !s || !bars || (days()?.time.length ?? 0) < YOUNG_DAYS) return;
     const f = untrack(fine);
-    if (f?.bars === bars && f.span.from <= s.from && f.span.to >= s.to) return;
+    if (f?.bars === bars && covers(f.span, s)) return;
+    const kept = finer.get(`${m} ${bars}`);
     let current = true;
-    const timer = setTimeout(async () => {
-      const [got] = await call('lowerBars', { market: m, interval: bars, barMs: Math.ceil(s.to - s.from), times: [Math.floor(s.from)] }).catch(() => [null]);
-      if (current && got?.time.length) setFine({ ...lineOf(got), bars, span: s });
-    }, DETAIL_MS);
+    const timer = setTimeout(
+      async () => {
+        const read = readFiner(m, bars, s);
+        const line = await read.line;
+        if (current && line) setFine({ ...line, bars, span: read.span });
+      },
+      kept && covers(kept.span, s) ? 0 : DETAIL_MS,
+    );
     onCleanup(() => {
       current = false;
       clearTimeout(timer);
@@ -252,6 +283,9 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
         go(dragged(kind ?? 'move', from, (ev.clientX - x0) * per, whole()!, least()), kind ?? 'move');
       },
       () => {
+        // Asked for once more: held still before it was let go, the chart was there already and nothing
+        // more would say so, and the strip would stay where it was put whatever the chart did next.
+        due ??= asked();
         flush();
         setGrip(null);
         if (kind === 'from' || kind === 'to') refit();
@@ -259,6 +293,13 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
     );
   };
   let stop = () => {};
+  /** Its top edge dragged. */
+  const size = (e: PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const foot = e.clientY + host.parentElement!.offsetHeight;
+    stop = pointerDrag((m) => stand(foot - m.clientY), keepHeight);
+  };
   onCleanup(() => {
     stop();
     cancelAnimationFrame(frame);
@@ -489,6 +530,15 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
 
   return (
     <div class="mini" classList={{ under: !!props.of }} style={{ left: `${room()}px` }}>
+      <div
+        class="mini-size"
+        aria-hidden="true"
+        onPointerDown={size}
+        onDblClick={() => {
+          stand(HEIGHT);
+          keepHeight();
+        }}
+      />
       <Show when={!props.of}>
         <span class="mini-name">
           <span>{chart() ? `${symbolOf(market()!)} ${tfLabel(timeframe()!)}` : tl('Minimap')}</span>
@@ -534,9 +584,12 @@ export function Minimap(props: { /** The one chart it is of; without, the chart 
           <Icon name="tack" size={12} />
         </button>
       </Show>
-      <button class="iconbtn" aria-label={tl('Hide the minimap')} data-tip="Hide the minimap" onClick={() => showMinimap(props.of ?? FOOT, false)}>
-        <Icon name="close" size={11} />
-      </button>
+      {/* Under a chart, the button it was put there with takes it away. */}
+      <Show when={!props.of}>
+        <button class="iconbtn" aria-label={tl('Hide the minimap')} data-tip="Hide the minimap" onClick={() => showMinimap(FOOT, false)}>
+          <Icon name="close" size={11} />
+        </button>
+      </Show>
     </div>
   );
 }

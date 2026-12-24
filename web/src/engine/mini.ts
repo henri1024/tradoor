@@ -38,8 +38,8 @@ export interface MiniSlot {
 
 type Go = Extract<ToWorker, { t: 'go' }>;
 
-/** Each minimap on show, by its number: the chart it is of and where that is told of. */
-const strips = new Map<number, { chart: string | null; port: MessagePort }>();
+/** Each minimap on show, by its number: the chart it is of, where that is told of, and what it was last told. */
+const strips = new Map<number, { chart: string | null; port: MessagePort; told?: string }>();
 /** The worker's own sums, handed over rather than carried twice. */
 let info: (timeframe: string) => { barMs: number };
 let intervalMs: (interval: string) => number;
@@ -86,10 +86,15 @@ function reach({ timeframe }: MiniSlot, series: CandleSeries): number {
 function tell(slot: MiniSlot, done = false): void {
   if (!slot.series || !slot.candlesIn) return;
   let view: MiniView | undefined;
-  for (const { chart, port } of strips.values()) {
-    if (chart !== slot.id) continue;
+  for (const strip of strips.values()) {
+    if (strip.chart !== slot.id) continue;
     const e = slot.engine;
-    port.postMessage((view ??= [e.bar_time_at(0) ?? 0, e.edge_time() ?? 0, reach(slot, slot.series), slot.replayAt ?? 0, done, slot.timeframe]));
+    view ??= [e.bar_time_at(0) ?? 0, e.edge_time() ?? 0, reach(slot, slot.series), slot.replayAt ?? 0, done, slot.timeframe];
+    // A chart is drawn ten times a second for its last price alone. Not the same news once it has been
+    // given another market or timeframe (`gen`): the page has let go of what it was told before.
+    const news = `${slot.gen} ${view}`;
+    if (done || news !== strip.told) strip.port.postMessage(view);
+    strip.told = news;
   }
 }
 
