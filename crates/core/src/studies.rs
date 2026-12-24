@@ -205,7 +205,7 @@ pub static STUDIES: [StudyDefinition; 24] = [
     StudyDefinition { kind: StudyKind::VisibleProfile, short: "VPVR", group: Group::Price, params: &[p("rows", 24, 5, 200), p("va", 70, 1, 100), p("width", 30, 5, 90), p("side", 0, 0, 1)] },
     // `session` 0 New York, 1 London, 2 Asia, 3 Custom; `range` 0 Latest session, 1 Recent sessions;
     // `ticks` 0 auto, >0 ticks per row; `va` value area %; `width` max histogram width % of session/plot.
-    StudyDefinition { kind: StudyKind::SessionProfile, short: "Session V+D", group: Group::Price, params: &[p("session", 0, 0, 3), p("range", 0, 0, 1), p("ticks", 0, 0, 10000), p("va", 70, 1, 100), p("width", 30, 5, 90)] },
+    StudyDefinition { kind: StudyKind::SessionProfile, short: "Session V+D", group: Group::Price, params: &[p("session", 0, 0, 4), p("range", 0, 0, 1), p("ticks", 0, 0, 10000), p("va", 70, 1, 100), p("width", 30, 5, 90)] },
     // `window` a place in 12h, 1d, 3d, 7d, 14d, 30d; `lev` 0 every assumed leverage, 1 5–10×, 2 20–25×, 3 50–100×; `side` 0 the right edge, 1 the left.
     StudyDefinition { kind: StudyKind::LiqLevels, short: "Liq Levels", group: Group::Price, params: &[p("window", 1, 0, 5), p("width", 25, 5, 90), p("side", 0, 0, 1), p("lev", 0, 0, 3)] },
     StudyDefinition { kind: StudyKind::Atr, short: "ATR", group: Group::Atr, params: &[p("length", 14, 2, 1000)] },
@@ -291,8 +291,8 @@ impl StudySpec {
             return format!("{short} {}", self.param(0));
         }
         if self.kind == StudyKind::SessionProfile {
-            const NAMES: [&str; 4] = ["NY", "London", "Asia", "Custom"];
-            return format!("{short} · {}", NAMES[self.param(0).min(3)]);
+            const NAMES: [&str; 5] = ["NY", "London", "Asia", "Custom", "Daily (UTC)"];
+            return format!("{short} · {}", NAMES[self.param(0).min(4)]);
         }
         if self.kind == StudyKind::LiqLevels {
             return format!("{short} {}", LIQ_WINDOWS[self.param(0).min(5)]);

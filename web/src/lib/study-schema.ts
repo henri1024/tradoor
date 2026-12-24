@@ -279,7 +279,7 @@ const PARAMS: Record<string, Record<string, ParamUi>> = {
   },
   vpvr: { rows: { label: 'Rows' }, va: { label: 'Value area, %' }, width: { label: 'Width, % of pane' }, side: { label: 'Side', options: ['Right', 'Left'] } },
   sessionprofile: {
-    session: { label: 'Session', options: ['New York', 'London', 'Asia', 'Custom'] },
+    session: { label: 'Session', options: ['New York', 'London', 'Asia', 'Custom', 'Daily (UTC)'] },
     range: { label: 'Profiles', options: ['Latest session', 'Recent sessions'] },
     ticks: { label: 'Ticks per row', hint: '0 chooses a row size from the session range' },
     va: { label: 'Value area, %' },
@@ -404,6 +404,7 @@ export function studyPlots(id: string, lines: readonly StudyLine[]): StylePlot[]
   if (kind === 'sessions') out.push({ key: 'asia', label: 'Asia', color: '#e3cd2a', noWidth: true }, { key: 'london', label: 'London', color: '#c8202e', noWidth: true }, { key: 'ny', label: 'New York', color: '#2f5bd8', noWidth: true });
   if (kind === 'moon') out.push({ key: 'full', label: 'Full moon', color: '#f5efc8', noWidth: true }, { key: 'new', label: 'New moon', color: '#9aa0a6', noWidth: true });
   if (kind === 'vpvr') out.push({ key: 'up', label: 'Bars that closed up', theme: 'bull', noWidth: true }, { key: 'down', label: 'Bars that closed down', theme: 'bear', noWidth: true }, { key: 'poc', label: 'Point of control', theme: 'tpoPoc', width: 1, noPattern: true }, { key: 'va', label: 'Value area edges', theme: 'text', width: 1, noPattern: true });
+  if (kind === 'sessionprofile') out.push({ key: 'volume', label: 'Total volume', color: '#7fb2ff99', noToggle: true, noWidth: true });
   if (kind === 'liqmap') out.push({ key: 'long', label: 'Longs liquidated', theme: 'bear', noWidth: true }, { key: 'short', label: 'Shorts liquidated', theme: 'bull', noWidth: true });
   if (kind === 'swingmap') out.push({ key: 'labels', label: 'Swing labels', onlyToggle: true }, { key: 'stats', label: 'Averages in the legend', onlyToggle: true });
   if (kind === 'flow') out.push({ key: 'bought', label: 'Bought', theme: 'bull', noWidth: true }, { key: 'sold', label: 'Sold', theme: 'bear', noWidth: true });
