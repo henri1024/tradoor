@@ -13,7 +13,7 @@
 import { baseOf, isSpot, spotPair, SPOT_QUOTE, VENUE_INFO, type AccountRef, type Fill, type FundingPay, type Guards, type Holding, type Link, type MarketInfo, type Network, type OpenOrder, type OrderRequest, type PastOrder, type Position, type Tif, type Venue } from '../protocol';
 import { positionFills } from '../position-fills';
 import { midOf, reprice } from '../reprice';
-import { childOf, emptyState, Follows, guard, isPartial, marketBound, num, partialSize, SPOT_REDUCE, SPOT_UNREAD, spotRefusal, throttle, tpslOf, unanswered, type Candle, type Child, type Conn, type Env, type Hub } from './common';
+import { childOf, emptyState, Follows, guard, isPartial, marketBound, num, partialSize, SPOT_REDUCE, SPOT_UNREAD, spotRefusal, throttle, tpslOf, unanswered, type Candle, type Child, type ChildNow, type Conn, type Env, type Hub } from './common';
 import { Reach, words, type Feed } from './reach';
 
 export interface Market extends MarketInfo {
@@ -38,6 +38,11 @@ export const fixed = (v: number, decimals: number): string => v.toFixed(Math.max
 export const decimals = (step: number): number => (step.toFixed(12).replace(/0+$/, '').split('.')[1] ?? '').length;
 /** Coins on the market's grid: rounded down, never more than asked. */
 export const onStep = (m: Market, size: number): number => num(fixed(Math.floor(size / m.step + 1e-9) * m.step, m.szDecimals));
+/** What goes on again of an order taken off to move it, by what its cancel says had filled: 0, too little for an order of its own. */
+export function restOf(m: Market, o: OpenOrder, filled: number, price: number): number {
+  const rest = onStep(m, o.origSize - Math.max(filled || 0, o.origSize - o.size));
+  return rest >= m.minQty && rest * price >= m.minUsd ? rest : 0;
+}
 /** A size as the exchange takes it. */
 export const qty = (m: Market, size: number): string => fixed((Math.floor(size / m.step + 1e-9) * m.step) / m.lot, m.digits);
 export const px = (m: Market, price: number): string => fixed(Math.round(price / m.tick) * m.tick, m.pxDecimals);
@@ -304,6 +309,9 @@ export interface Told {
   why?: string;
 }
 
+/** An order asked for by its name, with what it traded at on average. */
+export type Seen = Told & { avg?: number };
+
 /** A fill as an exchange tells of it, by its ids: its own, and its order's. */
 export type ToldFill = Omit<Fill, 'oid' | 'tid'> & { xid: string; orderId: string };
 
@@ -318,6 +326,8 @@ export type Leg = { id: string; order: OpenOrder };
 const WATCHING = 'Watching only: this account has no API key';
 /** An exchange's word for an order that is not there: done already, as far as a cancel goes. */
 const GONE = /no such order/i;
+/** Asked for one order: there is none by that name. BingX's spot says so in words alone, under a code for much else. */
+const MISSING = /no such order|order[^.]*(not exist|not found)/i;
 /** Requests at once where an exchange takes them one by one. */
 const AT_ONCE = 10;
 
@@ -378,7 +388,7 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
   protected atMarket = new Set<string>();
   /** The client ids of algos' orders. */
   private kids = new Set<string>();
-  /** What the exchange pushed of each order, numbered: a list asked for before a push is older than it. */
+  /** What the exchange pushed of each order and position, numbered: a list asked for before a push is older than it. */
   protected pushes = 0;
   private pushed = new Map<string, { n: number; at: number }>();
   /** How long the exchange's lists may be behind its own stream, in ms: a push that fresh outweighs a list asked for after it. */
@@ -396,7 +406,13 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     this.hub.env.say({ t: 'state', account: this.ref.id, state: this.state });
   });
   /** The figures and positions read again soon: what an order or a fill moved. */
-  protected refresh = throttle(500, () => void this.readAccount(true).catch(() => {}));
+  protected refresh = throttle(500, () => void this.readAccount(true).then((ok) => this.refreshed(ok), () => this.refreshed(false)));
+  private figuresMissed = 0;
+  /** Asked for as something changed: not read, it is asked again in 2 s, 4 s, 8 s, and then as often as it is anyway. */
+  private refreshed(ok: boolean) {
+    if (ok) this.figuresMissed = 0;
+    else if (this.figuresMissed < 3) setTimeout(() => !this.stopped && this.refresh(), 2_000 * 2 ** this.figuresMissed++);
+  }
 
   constructor(
     public ref: AccountRef,
@@ -413,7 +429,7 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
   /** Everything read over REST: figures, positions, open orders, TP / SL, the latest fills. True once positions and orders are known. */
   protected abstract readAll(): Promise<boolean>;
   /** The figures and the positions alone. */
-  protected abstract readAccount(quiet?: boolean): Promise<void>;
+  protected abstract readAccount(quiet?: boolean): Promise<boolean>;
   /** A coin's leverage and margin mode, where the exchange lists them one coin at a time. */
   protected readSetUp(_m: Market): void {}
   /** Orders placed: each one's refusal, or null. */
@@ -450,11 +466,13 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     if (this.ref.mode !== 'trade') return;
     this.begin();
     let n = 0;
-    // The stream carries changes; what it does not say (a liquidation price, margin) is read every 15 s. While it is
-    // down, everything is.
+    // The stream carries changes; what it does not say (a liquidation price, margin) is read every 30 s, or every minute
+    // with nothing held or open: BingX and Bitunix are reached through tradoor's server, which everybody's reads share.
+    // While the stream is down, everything is read.
     this.poller = setInterval(() => {
       n++;
-      if (this.streaming()) n % 3 === 0 && this.refresh();
+      if (this.unreadUntil && Date.now() >= this.unreadUntil) void this.snapshot();
+      else if (this.streaming()) n % (this.positions.size || this.open.size ? 6 : 12) === 0 && this.refresh();
       else if (n % this.downEvery === 0) void this.snapshot();
     }, 5_000) as unknown as number;
   }
@@ -463,6 +481,17 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     this.stopped = true;
     clearInterval(this.poller);
     this.end();
+  }
+
+  /** When all of it is read again, a part of the last read not come; and how many reads in a row missed one. */
+  private unreadUntil = 0;
+  private misses = 0;
+  /**
+   * A part of the account could not be read. The stream tells of changes alone: what it missed while it was down, or
+   * an account never read, would stay so for as long as it is up. Asked for again in 5 s, then ever later, half a minute at most.
+   */
+  protected unread(): void {
+    this.unreadUntil ||= Date.now() + Math.min(30_000, 5_000 * 2 ** this.misses++);
   }
 
   private reading = false;
@@ -474,7 +503,10 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     this.reading = true;
     do {
       this.readAgain = false;
+      if (!this.unreadUntil) this.misses = 0;
+      this.unreadUntil = 0;
       if (await this.readAll().catch(() => false)) this.loaded = true;
+      else this.unread();
       this.changed();
     } while (this.readAgain && !this.stopped);
     this.reading = false;
@@ -534,36 +566,82 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     return n;
   }
 
+  /** A list is asked for now: its place among what is pushed, and among the other lists. */
+  protected asking = (): number => {
+    const n = ++this.pushes;
+    if (this.lag) {
+      this.asks.set(n, Date.now());
+      if (this.asks.size > 200) this.asks.delete(this.asks.keys().next().value!);
+    }
+    return n;
+  };
+  private asks = new Map<number, number>();
+  /** What a list tells is of this time at the oldest: the exchange's own lists may be a moment behind. */
+  protected asOf = (asked: number): number => (this.asks.get(asked) ?? Date.now()) - this.lag;
+  /** Pushed since a list was asked for, or a moment before it, or told by a list asked for later: that is the newer word. */
+  protected newer(id: string, asked: number): boolean {
+    const p = this.pushed.get(id);
+    return !!p && (p.n > asked || (this.lag > 0 && p.at > this.asOf(asked)));
+  }
+  /** `changed`: a list said it, and it was news. Where lists trail, another asked for just after may still be of before it. */
+  private heard(id: string, asked?: number, changed = false) {
+    this.pushed.delete(id);
+    this.pushed.set(id, asked === undefined ? { n: ++this.pushes, at: Date.now() } : { n: asked, at: changed ? (this.asks.get(asked) ?? 0) : 0 });
+    if (this.pushed.size > 2000) this.pushed.delete(this.pushed.keys().next().value!);
+  }
+
   /**
    * Orders told of. Pushed, or (`whole`) every open one of a kind as listed: any other of that kind is then gone,
    * but for one pushed since the list was asked for, whose push is the newer word.
    */
   protected tell(list: Told[], whole?: { of: (o: OpenOrder) => boolean; asked: number }) {
-    const newer = (id: string) => {
-      const p = this.pushed.get(id);
-      return !!whole && !!p && (p.n > whole.asked || Date.now() - p.at < this.lag);
-    };
-    if (whole) for (const [id, o] of this.open) if (whole.of(o) && !newer(id)) this.open.delete(id);
+    // One order may be told twice over, as filled and as gone: what is newer is seen before any of it is taken in.
+    const known = new Set(whole ? [...list.map((t) => t.id), ...this.open.keys()].filter((id) => this.newer(id, whole.asked)) : []);
+    if (whole) {
+      const there = new Set(list.map((t) => t.id));
+      for (const [id, o] of this.open) if (whole.of(o) && !known.has(id) && !there.has(id)) this.over(id), this.heard(id, whole.asked, true);
+    }
     for (const { id, open, order: told, why } of list) {
-      if (newer(id)) continue;
-      const order: PastOrder = { ...told, oid: this.idOf(id) };
-      if (!whole) {
-        this.pushed.delete(id);
-        this.pushed.set(id, { n: ++this.pushes, at: Date.now() });
-        if (this.pushed.size > 1000) this.pushed.delete(this.pushed.keys().next().value!);
+      const was = this.open.get(id);
+      const news = was?.size !== told.size || was.price !== told.price || was.trigger !== told.trigger;
+      if (open && known.has(id)) {
+        if (was && news) this.behind();
+        continue;
       }
+      const order: PastOrder = { ...told, oid: this.idOf(id) };
+      // One over is over for good: a list still showing it open, asked for since, is behind.
+      this.heard(id, open ? whole?.asked : undefined, news);
       if (order.cloid) this.cids.set(id, order.cloid);
+      if (order.cloid && this.kids.has(order.cloid)) this.gets(order.cloid, id, order.origSize - order.size);
       if (open) {
+        // Back from the dead: one of the two lists was late on its way, and a third says which.
+        if (this.ended.delete(id) && whole) this.third ||= setTimeout(() => ((this.third = 0), !this.stopped && void this.snapshot()), 1_000) as unknown as number;
         const { status: _s, statusTime: _t, ...o } = order;
         this.open.set(id, o);
         continue;
       }
-      this.open.delete(id);
+      this.over(id);
       this.closed = [order, ...this.closed.filter((c) => c.oid !== order.oid)].slice(0, 100);
       // An order the exchange undid after taking it is said aloud, but not an algo's (a chase places its own again).
       if (!whole && why && (order.size > 0 || order.positionTpsl) && !this.kids.has(order.cloid ?? ''))
         this.hub.env.activity(this.ref.id, order.trigger !== null ? `${order.coin} ${order.kind} at ${order.trigger}` : `${order.buy ? 'Buy' : 'Sell'} ${order.origSize} ${order.coin}${order.price && order.kind !== 'Market' ? ` @ ${order.price}` : ''}`)('refused', `${this.hub.name} cancelled ${order.size < order.origSize ? `the ${num(order.size.toFixed(10))} left` : 'it'}: ${why}`, true);
     }
+    this.listOrders();
+  }
+
+  /** Orders that are over, the latest of them. */
+  private ended = new Set<string>();
+  private third = 0;
+  private over(id: string) {
+    if (!this.open.delete(id)) return;
+    this.ended.add(id);
+    if (this.ended.size > 500) this.ended.delete(this.ended.keys().next().value!);
+  }
+
+  /** Another is there in its place: a list on its way from before does not bring it back. */
+  protected forget(id: string) {
+    this.over(id);
+    this.heard(id);
     this.listOrders();
   }
 
@@ -576,11 +654,28 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     this.changed();
   }
 
-  /** Positions told of: every one there is, or those that changed (gone at a size of 0). */
-  protected hold(list: [key: string, p: Held][], whole: boolean) {
-    if (whole) this.positions.clear();
+  private heldAt = 0;
+  /**
+   * Positions told of: those that changed (gone at a size of 0), or (`whole`) every one there is, as listed. One
+   * pushed since the list was asked for stays as it was pushed: one just closed would come back for a moment.
+   */
+  protected hold(list: [key: string, p: Held][], whole?: { asked: number }) {
+    // Two lists on their way at once may come in the other order.
+    if (whole && whole.asked < this.heldAt) return;
+    if (whole) this.heldAt = whole.asked;
+    const newer = (key: string) => !!whole && this.newer(key, whole.asked);
+    if (whole) {
+      const there = new Set(list.map(([key]) => key));
+      for (const key of this.positions.keys()) if (!there.has(key)) newer(key) ? this.behind() : (this.positions.delete(key), this.heard(key, whole.asked, true));
+    }
     if (this.fundingApart) for (const [, p] of list) p.funding = this.fundingOf(p);
     for (const [key, p] of list) {
+      // Of the same size as pushed, the list says more of it: its margin, its liquidation price.
+      if (newer(key) && this.positions.get(key)?.size !== p.size) {
+        this.behind();
+        continue;
+      }
+      if (this.positions.get(key)?.size !== p.size || !whole) this.heard(key, whole?.asked, true);
       if (!p.size) {
         this.positions.delete(key);
         continue;
@@ -594,6 +689,9 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     this.listOrders();
   }
 
+  /** A list says other than what was heard after it, or just before: read again, where an exchange's lists are known to trail. */
+  protected behind() {}
+
   /** An exchange that does not say a position's funding with it: added up here from the payments since it opened. */
   protected readonly fundingApart: boolean = false;
   private paid: FundingPay[] = [];
@@ -606,7 +704,9 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     void this.fundingHistory(Date.now() - 7 * 86_400_000).then(
       (paid) => {
         this.paid = paid;
-        this.hold([...this.positions], false);
+        for (const p of this.positions.values()) p.funding = this.fundingOf(p);
+        this.listPositions();
+        this.changed();
       },
       () => (this.paidHour = 0),
     );
@@ -637,8 +737,10 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     this.changed();
   }
 
-  /** What is owned on spot: all of it, or the coins that changed. */
-  protected own(list: { asset: string; amount: number; available: number; value: number }[], whole: boolean) {
+  /** What is owned on spot: all of it (`whole`, as listed), or the coins that changed. A list asked for before the last change is of before it. */
+  protected own(list: { asset: string; amount: number; available: number; value: number }[], whole?: { asked: number }) {
+    if (whole && this.newer('wallet', whole.asked)) return;
+    this.heard('wallet', whole?.asked);
     if (whole) this.owned.clear(), (this.state.holdings ??= []);
     for (const h of list) {
       if (h.amount > 0) this.owned.set(h.asset, { ...h, available: Math.min(h.amount, Math.max(0, h.available)), coin: null });
@@ -657,6 +759,7 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
 
   /** Fills told of, the oldest first, once each however often they are. */
   protected filled(list: ToldFill[]) {
+    if (!list.length) return;
     const known = new Set(this.state.fills.map((f) => f.tid));
     const fresh: Fill[] = [];
     for (const { orderId, ...f } of list) {
@@ -744,12 +847,23 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
   }
 
   /** Orders sent, the first refusal said. Any refused for the position mode was not taken, and goes once more in the other. */
-  private async sendAll(asks: Ask[]): Promise<string | null> {
+  private sendAll(asks: Ask[]): Promise<string | null> {
+    return this.away(asks, this.sendEach(asks));
+  }
+  /** Orders on their way until `sent` ends. */
+  private away<T>(asks: { m: Market; id: string }[], sent: Promise<T>): Promise<T> {
+    const over = sent.catch(() => {}).finally(() => asks.forEach((a) => this.sending.delete(a.id)));
+    for (const a of asks) this.sending.set(a.id, { m: a.m, over });
+    return sent;
+  }
+  private async sendEach(asks: Ask[]): Promise<string | null> {
     const no = await this.send(asks);
+    const refused = (list: Ask[], why: (string | null)[]) => list.forEach((a, i) => why[i] && !unanswered(why[i]!) && this.kids.has(a.id) && this.untaken.add(a.id));
     const again = asks.filter((_, i) => no[i] && this.wrongMode(no[i]!));
-    if (!again.length) return no.find((x) => x !== null) ?? null;
+    if (!again.length) return refused(asks, no), no.find((x) => x !== null) ?? null;
     this.setHedge(!this.hedge);
     const then = await this.send(again);
+    refused(asks, no.map((x) => (x && this.wrongMode(x) ? null : x))), refused(again, then);
     return no.find((x) => x !== null && !this.wrongMode(x)) ?? then.find((x) => x !== null) ?? null;
   }
 
@@ -778,7 +892,7 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
       if (no) return no;
       // A buy stop waits for the price to rise to it, a sell stop for it to fall; on the other side it is a take profit.
       const tp = tpslOf(req.buy, trigger, book) === 'tp';
-      return this.noted(`${side} ${size} ${m.coin} stop @ ${trigger}${limit ? `, limit ${req.price}` : ''}`, () => this.sendStop({ m, buy: req.buy, size, trigger, rise: tp !== req.buy, tp, limit, price: req.price ?? 0, reduceOnly, id }));
+      return this.noted(`${side} ${size} ${m.coin} stop @ ${trigger}${limit ? `, limit ${req.price}` : ''}`, () => this.stopAway({ m, buy: req.buy, size, trigger, rise: tp !== req.buy, tp, limit, price: req.price ?? 0, reduceOnly, id }));
     }
     const market = req.kind === 'market';
     const best = req.buy ? (book?.ask ?? 0) : (book?.bid ?? 0);
@@ -789,19 +903,74 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     return this.noted(`${side} ${size} ${m.coin} ${market ? 'at market' : `@ ${req.price}`}${req.tp ? `, TP ${req.tp}` : ''}${req.sl ? `, SL ${req.sl}` : ''}`, () => this.sendAll([ask]));
   }
 
+  /** Orders on their way to the exchange, by client id; and those on their way to another price, by the name they have here. */
+  private sending = new Map<string, { m: Market; over: Promise<unknown> }>();
+  private shifting = new Map<string, Promise<unknown>>();
+  private named1 = (r: Ref): string => r.cid ?? r.order?.cloid ?? r.id ?? '';
+  /** What is under way with an order that could give it another id, or bring it there after it was cancelled. */
+  private underWay = (r: Ref): Promise<unknown> | undefined => this.shifting.get(this.named1(r)) ?? (r.order ? undefined : this.sending.get(this.named1(r))?.over);
+
+  /** An order as it is by now: moved, some exchanges have it under another id. */
+  private nowOf(r: Ref): Ref {
+    if (r.id && this.open.has(r.id)) return { ...r, order: this.open.get(r.id)! };
+    const cid = r.cid ?? r.order?.cloid ?? null;
+    if (!cid) return r;
+    const [id, order] = [...this.open].find(([, o]) => o.cloid === cid) ?? [null, r.order];
+    return { m: r.m, id, cid, order };
+  }
+
+  /** One order's moves go one after another: each may be known by an id the last one gave it, or be a new order in its place. */
+  protected shift(r: Ref, run: (r: Ref) => Promise<string | null>): Promise<string | null> {
+    const name = this.named1(r);
+    const before = this.underWay(r);
+    const moved = before ? before.then(() => run(this.nowOf(r))) : run(r);
+    const over = moved.catch(() => {}).finally(() => this.shifting.get(name) === over && this.shifting.delete(name));
+    this.shifting.set(name, over);
+    return moved;
+  }
+
+  private stopAway = (a: StopAsk): Promise<string | null> => this.away([a], this.sendStop(a));
+  /** A position's TP / SL on their way: nothing waits for them but the kill switch. */
+  private guarding = new Set<Promise<unknown>>();
+  private guarded(run: Promise<string | null>): Promise<string | null> {
+    const over = run.catch(() => {}).finally(() => this.guarding.delete(over));
+    this.guarding.add(over);
+    return run;
+  }
+
   private refOf(oid: number, coin: string): Ref | null {
     const id = this.orderIds.get(oid);
     const m = this.hub.byCoin.get(coin);
-    return id && m ? { m, id, cid: null, order: this.open.get(id) ?? null } : null;
+    if (!id || !m) return null;
+    const order = this.open.get(id) ?? null;
+    // Gone from the list as it was clicked: moved, it is there under another id.
+    const cid = order ? null : (this.cids.get(id) ?? null);
+    const now = cid ? this.nowOf({ m, id, cid, order }) : null;
+    return now?.id ? now : { m, id, cid: null, order };
   }
 
   /** Orders cancelled, each kind of market and a trigger apart: one refused stops none of the others. */
   private async dropAll(refs: Ref[]): Promise<(string | null)[]> {
+    const busy = refs.filter((r) => this.underWay(r));
+    if (!busy.length) return this.dropNow(refs);
+    // One on its way lands after its cancel, or under another id: it goes once it is there.
+    return (await Promise.all([this.dropNow(refs.filter((r) => !busy.includes(r))), ...busy.map((r) => this.underWay(r)!.then(() => this.dropNow([this.nowOf(r)])))])).flat();
+  }
+  /** The kill switch's: every one there is of a kind, for which an exchange may have one request. */
+  protected sweep(refs: Ref[]): Promise<(string | null)[]> {
+    return this.dropAll(refs);
+  }
+  private async dropNow(refs: Ref[]): Promise<(string | null)[]> {
     const kind = (r: Ref) => (isSpot(r.m.coin) ? 2 : r.order && r.order.trigger !== null ? 1 : 0);
     const out: (string | null)[] = [];
     for (const k of [0, 1, 2]) {
       const some = refs.filter((r) => kind(r) === k);
-      if (some.length) out.push(...(await this.drop(some)));
+      if (!some.length) continue;
+      const no = await this.drop(some);
+      out.push(...no);
+      // Not there, says the exchange: what is listed all the same in a moment is read again.
+      const gone = some.filter((r, i) => r.id && no[i] && GONE.test(no[i]!));
+      if (gone.length) setTimeout(() => !this.stopped && gone.some((r) => this.open.has(r.id!)) && void this.snapshot(), 2_000);
     }
     return out;
   }
@@ -819,8 +988,8 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     if (!ref?.order) return `No such ${o.coin} order`;
     const order = ref.order;
     if (isSpot(o.coin) && order.trigger !== null) return `tradoor does not move a spot stop: move it on ${this.hub.name}`;
-    if (order.trigger !== null) return this.noted(`Move ${o.coin} ${order.kind} to ${price}`, () => this.moveTrigger({ ...ref, id: ref.id!, order }, price));
-    return this.noted(`Move ${o.coin} ${o.buy ? 'buy' : 'sell'} to ${price}`, () => this.amend(ref, price, order.origSize, order.buy));
+    if (order.trigger !== null) return this.noted(`Move ${o.coin} ${order.kind} to ${price}`, () => this.shift(ref, async (r) => (r.id && r.order ? this.moveTrigger({ ...r, id: r.id, order: r.order }, price) : `It was moved a moment ago: move it from where it is now`)));
+    return this.noted(`Move ${o.coin} ${o.buy ? 'buy' : 'sell'} to ${price}`, () => this.shift(ref, (r) => this.amend(r, price, r.order?.origSize ?? order.origSize, order.buy)));
   }
 
   async leverage(coin: string, lev: number, cross: boolean): Promise<string | null> {
@@ -848,12 +1017,13 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     return no;
   }
 
-  /** The TP / SL that covers all of a position: set as the whole one's, or a part that has come to be all of it. */
+  /** The TP / SL that covers all of a position: set as the whole one's, or else a part that has come to be all of it. */
   protected wholeLegs(p: Held): { tp?: Leg; sl?: Leg } {
     const there: { tp?: Leg; sl?: Leg } = {};
     for (const [id, order] of this.open) {
       if (order.coin !== p.coin || order.trigger === null || !order.reduceOnly || order.buy !== p.size < 0 || isPartial(order, p.size)) continue;
-      there[/take profit/i.test(order.kind) ? 'tp' : 'sl'] ??= { id, order };
+      const leg = /take profit/i.test(order.kind) ? 'tp' : 'sl';
+      if (!there[leg] || (order.positionTpsl && !there[leg].order.positionTpsl)) there[leg] = { id, order };
     }
     return there;
   }
@@ -879,13 +1049,19 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
       const taken = [...this.open.values()].filter((o) => o.coin === coin && o.trigger !== null && o.reduceOnly && o.buy === p.size < 0 && isPartial(o, p.size) && isTp === /take profit/i.test(o.kind)).reduce((n, o) => n + o.size, 0);
       const size = partialSize(p.size, share, taken, (x) => onStep(m, x));
       if (!(size > 0)) return isTp ? 'Partial take profits already cover the whole position' : 'Partial stops already cover the whole position';
-      no = await this.noted(`${coin} ${isTp ? 'TP' : 'SL'} ${Math.round(share * 100)}% at ${at}`, () => this.addExit(m, p, isTp, at, size));
+      no = await this.noted(`${coin} ${isTp ? 'TP' : 'SL'} ${Math.round(share * 100)}% at ${at}`, () => this.guarded(this.addExit(m, p, isTp, at, size)));
     } else {
       const what = `${coin} ${[...(tp !== null ? [`TP ${tp}`] : []), ...(sl !== null ? [`SL ${sl}`] : [])].join(', ')}`;
-      no = await this.noted(what, () => this.setExits(m, p, tp, sl, this.wholeLegs(p)));
+      no = await this.noted(what, () => this.guarded(this.setExits(m, p, tp, sl, this.wholeLegs(p))));
     }
     void this.snapshot();
     return no;
+  }
+
+  /** The whole position's TP or SL is on, and what it takes the place of goes: one that would not is said. */
+  protected async standIn(m: Market, old: Leg[]): Promise<string | null> {
+    const no = (await this.drop(old.map((l) => ({ m, id: l.id, cid: null, order: l.order })))).find((x) => x !== null && !GONE.test(x));
+    return no ? `It is set, but the one there before could not be cancelled: ${no}` : null;
   }
 
   /**
@@ -902,12 +1078,37 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
   }
 
   async flatten(coin: string | null, g: Guards, long?: boolean): Promise<string | null> {
+    if (coin !== null) return this.flat(coin, g, long);
+    const late = [...this.sending];
+    const moving = [...this.shifting.values(), ...this.guarding];
+    const said = new Set([await this.flat(null, g)]);
+    // What was on its way as the kill switch was pressed lands after it: waited for, and taken off by its name.
+    await Promise.all([...late.map(([, s]) => s.over), ...moving]);
+    if (late.length) await this.dropAll(late.map(([cid, { m }]): Ref => this.nowOf({ m, id: null, cid, order: null })));
+    // Then the account itself is asked: an order may have filled as it was being cancelled, or never been heard of here.
+    let read = await this.readBack();
+    if (read && (this.stillHeld().length || this.open.size)) said.add(await this.flat(null, g)), (read = await this.readBack());
+    const open = this.stillHeld().map((p) => `${Math.abs(p.size)} ${p.coin} ${p.size > 0 ? 'long' : 'short'}`);
+    if (!read) said.add(`The account could not be read after: check it on ${this.hub.name}`);
+    else if (open.length) said.add(`Still open: ${open.join(', ')}`);
+    return [...said].filter(Boolean).join('; ') || null;
+  }
+  private stillHeld = () => [...this.positions.values()].filter((p) => p.size !== 0);
+  /** The account read once what was just done to it has reached its lists. */
+  private async readBack(): Promise<boolean> {
+    await new Promise((r) => setTimeout(r, 300 + this.lag));
+    return (await this.readAll().catch(() => false)) && (await this.spotWhole());
+  }
+  /** Spot read whole, on an exchange that keeps it apart. */
+  protected spotWhole = (): Promise<boolean> => Promise.resolve(true);
+  private async flat(coin: string | null, g: Guards, long?: boolean): Promise<string | null> {
     const errors: string[] = [];
     const off = async (of: (o: OpenOrder) => boolean, what: string) => {
-      const refs = [...this.open.entries()].flatMap(([id, order]): Ref[] => (of(order) && this.hub.byCoin.has(order.coin) ? [{ m: this.hub.byCoin.get(order.coin)!, id, cid: null, order }] : []));
+      // One at the market ends by itself: a close of this very moment, cancelled, would leave its rest without a word.
+      const refs = [...this.open.entries()].flatMap(([id, order]): Ref[] => (order.kind !== 'Market' && of(order) && this.hub.byCoin.has(order.coin) ? [{ m: this.hub.byCoin.get(order.coin)!, id, cid: null, order }] : []));
       if (!refs.length) return;
       await this.noted(what, async () => {
-        const no = (await this.dropAll(refs)).filter((x): x is string => x !== null && !GONE.test(x));
+        const no = (await (coin === null ? this.sweep(refs) : this.dropAll(refs))).filter((x): x is string => x !== null && !GONE.test(x));
         errors.push(...new Set(no));
         return no[0] ?? null;
       });
@@ -968,7 +1169,7 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     const ref = this.kid(c);
     if (!ref) return `Not traded on ${this.hub.name}`;
     // `c.size` is what is left to fill; an exchange takes the order's whole size, or the price alone.
-    return this.noted(what, () => this.amend(ref, c.price, ref.order?.origSize ?? c.size, c.buy));
+    return this.noted(what, () => this.shift(ref, (r) => this.amend(r, c.price, r.order?.origSize ?? c.size, c.buy)));
   }
 
   async childCancel(children: Child[], what: string | null): Promise<string | null> {
@@ -977,8 +1178,63 @@ export abstract class CexConn<H extends CexHub = CexHub> implements Conn {
     return this.noted(what, async () => (await this.dropAll(refs)).find((x) => x !== null && !GONE.test(x)) ?? null);
   }
 
-  childState(c: Child): { open: boolean; remaining: number; filled: number; avg: number; known: boolean } {
-    return childOf(c.id, this.state.orders, this.state.fills, this.closed);
+  childState(c: Child): ChildNow {
+    if (this.untaken.has(c.id)) return { open: false, remaining: 0, filled: 0, avg: 0, known: true, sure: true };
+    const names = this.aka.get(c.id);
+    const st = childOf(c.id, this.state.orders, this.state.fills, names ? this.closed.filter((o) => !names.past.has(o.oid)) : this.closed);
+    const said = this.looked.get(c.id);
+    // Under more names than one, the end of the one heard of is not the end of it all.
+    return { ...st, filled: Math.max(st.filled, this.gotOf(c.id)), avg: st.avg || (said ?? 0), known: st.known || said !== undefined, sure: st.open || said !== undefined || (!!st.sure && (names?.names.length ?? 1) === 1) };
+  }
+
+  /** Orders of an algo the exchange refused; and what those it was asked about, and are over, traded at. By tradoor's id. */
+  private untaken = new Set<string>();
+  private looked = new Map<string, number>();
+  /** What each has filled, by the exchange's id of every order it has been: a move may make another of it. */
+  private got = new Map<string, Map<string, number>>();
+  private gotOf = (cid: string): number => num([...(this.got.get(cid)?.values() ?? [])].reduce((sum, x) => sum + x, 0).toFixed(10));
+  private gets(cid: string, id: string, filled: number) {
+    const all = this.got.get(cid) ?? new Map<string, number>();
+    this.got.set(cid, all.set(id, Math.max(all.get(id) ?? 0, filled)));
+    if (this.got.size > 500) this.got.delete(this.got.keys().next().value!);
+  }
+  /**
+   * One that a move made another of: the names it may be under now (more than one where a move was not answered),
+   * and the orders it was before, whose end is not its end.
+   */
+  private aka = new Map<string, { names: string[]; past: Set<number> }>();
+  /** Moved to another name, the order it was (`id`) forgotten with what that had filled; or `null`: asked to, and not answered. */
+  protected renamed(cid: string, to: string, id: string | null, filled: number | null) {
+    if (id && filled) this.gets(cid, id, filled);
+    const was = this.aka.get(cid) ?? { names: [cid], past: new Set<number>() };
+    this.aka.set(cid, filled === null ? { ...was, names: [...was.names, to] } : { names: [to], past: new Set([...this.cids].flatMap(([x, c]) => (c === cid && !this.open.has(x) ? this.idOf(x) : []))) });
+    if (this.aka.size > 500) this.aka.delete(this.aka.keys().next().value!);
+  }
+
+  /** An order by the client id it has there: `null`, there is none; a string, the refusal. */
+  protected abstract lookUp(m: Market, cid: string): Promise<Seen | null | string>;
+
+  async childLook(c: Child): Promise<'open' | 'over' | 'absent' | 'refused' | 'unanswered'> {
+    const m = this.hub.byCoin.get(c.coin);
+    if (!m) return 'absent';
+    // Between two names, or two sizes: what it says now is not what it will be.
+    if (this.shifting.has(c.id) || this.sending.has(c.id)) return 'unanswered';
+    const asked = this.asking();
+    const was = this.aka.get(c.id);
+    const names = was?.names ?? [c.id];
+    const said = (await Promise.all(names.map((cid) => this.lookUp(m, cid)))).map((x) => (typeof x === 'string' && MISSING.test(x) ? null : x));
+    // Moved on the way: the one asked about is not the one there now.
+    if (this.shifting.has(c.id) || this.aka.get(c.id) !== was) return 'unanswered';
+    const no = said.find((x) => typeof x === 'string');
+    if (typeof no === 'string') return unanswered(no) || /locked|fewer requests|was not sent|wait a (moment|minute|few seconds)|try again/.test(no) ? 'unanswered' : 'refused';
+    const rows = said.filter((x): x is Seen => !!x && typeof x !== 'string');
+    if (!rows.length) return 'absent';
+    // As a list is taken in, and no more of one than of the other: its own stream may have said more since.
+    this.tell(rows, { of: () => false, asked });
+    if (rows.some((t) => t.open)) return 'open';
+    this.looked.set(c.id, rows.find((t) => t.avg)?.avg ?? 0);
+    if (this.looked.size > 500) this.looked.delete(this.looked.keys().next().value!);
+    return 'over';
   }
 }
 

@@ -85,6 +85,11 @@ each('an order that got no answer is not sent again, over REST or the socket', a
   assertEquals([n, r.asked().length], [1, 0]);
 });
 
+each('an algo\'s order asked about while the exchange wants fewer requests is asked about again, not given up', async (r) => {
+  r.refuse(/order/i, { binance: -1015, bybit: 10018, okx: 50011, bingx: 100410, bitunix: 10006 }[r.name], '', 3);
+  assertEquals(await r.c.childLook({ id: r.c.childId('BTC'), coin: 'BTC', buy: true, size: 0.01, price: 44_000, tif: 'Alo', reduceOnly: false }), 'unanswered');
+});
+
 each('an exchange that does not know itself whether it took the order is not read as refusing it', async (r) => {
   for (const code of { binance: [-1000, -1006, -1007], bybit: [10000, 10016], okx: [50004, 50026, 51149], bingx: [100500, 101500, 109500], bitunix: [1, 10001] }[r.name]) {
     r.refuse(/order/, code, 'whatever it says');
@@ -145,7 +150,7 @@ each('an order opens, fills in part, and leaves the list when it is done', (r) =
   assertEquals([open!.coin, open!.buy, open!.price, open!.origSize, open!.kind, open!.tif, open!.reduceOnly, open!.cloid, open!.trigger], ['BTC', true, 44_000, 0.01, 'Limit', 'Alo', false, 'td1', null]);
   r.order({ ...o, state: 'filled' });
   assertEquals(r.state().orders, []);
-  assertEquals(r.c.childState({ id: 'td1' }), { open: false, remaining: 0, filled: 0.01, avg: 0, known: true });
+  assertEquals(r.c.childState({ id: 'td1' }), { open: false, remaining: 0, filled: 0.01, avg: 0, known: true, sure: true });
 });
 
 each('19-digit order ids stay apart, and keep the same small one', (r) => {
@@ -342,7 +347,10 @@ each('a move keeps the order’s whole size, what has filled with it', async (r)
   if (r.name === 'binance') assertEquals([o.quantity, o.price], ['0.010', '44010.0']);
   else if (r.name === 'bitunix') assertEquals([o.qty, o.price], ['0.0100', '44010.0']);
   // BingX's new order in its place is for what is left, and stays the algo's own.
-  else if (r.name === 'bingx') assertEquals([o.quantity, o.price, o.cancelRestrictions, r.c.mine(o.clientOrderId)], ['0.0060', '44010.0', 'ONLY_PARTIALLY_FILLED', 'td9']);
+  else if (r.name === 'bingx') {
+    const [off, on] = r.asked();
+    assertEquals([off!.rows[0].orderId, on!.rows[0].quantity, on!.rows[0].price, r.c.mine(on!.rows[0].clientOrderId)], ['77', '0.0060', '44010.0', 'td9']);
+  }
   else assertEquals([o.price ?? o.newPx, o.qty ?? o.newSz], ['44010.0', undefined]);
 });
 

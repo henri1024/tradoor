@@ -13,7 +13,7 @@ import { PARTNER } from '../partner';
 import { isSpot, type AccountRef, type FundingPay, type Network, type OpenOrder, type OrderRequest, type PastOrder, type Position } from '../protocol';
 import { HOSTS, isOpen, KEY_REFUSED, PING, refusal, signedParams, signedQuery, statusOf, TIF_IN, TIF_OUT, WORDS, type Params } from './binance-api';
 import { BinanceSpot } from './binance-spot';
-import { CexConn, CexHub, clientId, decimals, keepKey, pooled, px, qty, type Ask, type Creds, type Held, type Leg, type Market, type Ref, type StopAsk, type Told, type ToldFill } from './cex';
+import { CexConn, CexHub, clientId, decimals, keepKey, pooled, px, qty, type Ask, type Creds, type Held, type Leg, type Market, type Ref, type Seen, type StopAsk, type Told, type ToldFill } from './cex';
 import { num, TF_MS, type Candle, type Env } from './common';
 import { Feed, Line, Reach } from './reach';
 
@@ -197,13 +197,15 @@ export class BinanceConn extends CexConn<BinanceHub> {
     this.spot = new BinanceSpot(hub, {
       creds: (quiet) => this.creds(quiet),
       tell: (list, asked) => this.tell(list, asked === undefined ? undefined : { of: (o) => o.coin.includes('/'), asked }),
-      asked: () => this.pushes,
-      forget: (id) => (this.open.delete(id), this.listOrders()),
-      own: (list, whole) => this.own(list, whole),
+      asked: () => this.asking(),
+      forget: (id) => this.forget(id),
+      renamed: (cid, to, id, filled) => this.renamed(cid, to, id, filled),
+      own: (list, asked) => this.own(list, asked === undefined ? undefined : { asked }),
       filled: (list) => this.filled(list),
       usdOf: (asset, coin, at) => this.usdOf(asset, coin, at),
       atMarket: this.atMarket,
       known: () => ((this.spotKnown = true), this.changed()),
+      unread: () => this.unread(),
       complain: (why) => this.complain(why),
       prefix: PARTNER.binanceSpot ? `x-${PARTNER.binanceSpot}` : '',
     });
@@ -269,19 +271,21 @@ export class BinanceConn extends CexConn<BinanceHub> {
   /** The side an order acts on, where long and short are held apart. */
   private position = (buy: boolean, closing: boolean): Params => (this.hedge ? { positionSide: buy === closing ? 'SHORT' : 'LONG' } : {});
 
-  protected async readAccount(quiet = true) {
+  protected async readAccount(quiet = true): Promise<boolean> {
+    const asked = this.asking();
     const [a, p, set] = await Promise.all([this.rest('GET', '/fapi/v3/account', {}, quiet), this.rest('GET', '/fapi/v3/positionRisk', {}, quiet), this.rest('GET', '/fapi/v1/symbolConfig', {}, quiet)]);
-    this.readFigures(a, p, set);
+    const known = this.readFigures(a, p, set, asked);
     this.listHoldings();
     this.readPaid();
+    return known;
   }
 
-  private readFigures(a: Answer, p: Answer, set: Answer): boolean {
+  private readFigures(a: Answer, p: Answer, set: Answer, asked: number): boolean {
     for (const s of set.error ? [] : (set.result as any[])) {
       const m = this.hub.bySymbol.get(s.symbol);
       if (m) this.setTo(m, num(s.leverage), s.marginType !== 'ISOLATED');
     }
-    if (!p.error) this.hold((p.result as any[]).flatMap((x) => this.held(x)), true);
+    if (!p.error) this.hold((p.result as any[]).flatMap((x) => this.held(x)), { asked });
     if (!a.error) this.balance(num(a.result.totalMarginBalance), num(a.result.totalInitialMargin), num(a.result.availableBalance));
     return !p.error && !a.error;
   }
@@ -302,19 +306,22 @@ export class BinanceConn extends CexConn<BinanceHub> {
     ]];
   }
 
+  protected override spotWhole = () => this.spot.whole();
+
   protected async readAll(): Promise<boolean> {
-    const asked = this.pushes;
+    // Beside it, not after: a request here that is not answered is not to hold spot up as well.
+    this.spot.read();
+    const asked = this.asking();
     if (!this.leveragesAsked) void this.readLeverages();
     const get = (path: string) => this.rest('GET', path);
     const [mode, a, p, set, open, algos] = await Promise.all([get('/fapi/v1/accountConfig'), get('/fapi/v3/account'), get('/fapi/v3/positionRisk'), get('/fapi/v1/symbolConfig'), get('/fapi/v1/openOrders'), get('/fapi/v1/openAlgoOrders')]);
     const no = [a, p, open, algos].find((x) => x.error)?.error;
     if (no) this.complain(no);
     if (!mode.error) this.setHedge(!!mode.result.dualSidePosition);
-    const known = this.readFigures(a, p, set);
+    const known = this.readFigures(a, p, set, asked);
     if (!open.error) this.tell((open.result as any[]).flatMap((o) => this.told(this.listed(o)) ?? []), { of: (o) => o.trigger === null && !o.coin.includes('/'), asked });
     if (!algos.error) this.tell((algos.result as any[]).flatMap((o) => this.toldAlgo(this.algoRow(o)) ?? []), { of: (o) => o.trigger !== null && !o.coin.includes('/'), asked });
     void this.readFills().then(() => this.readPaid());
-    this.spot.read();
     return known && !open.error && !algos.error;
   }
 
@@ -331,10 +338,12 @@ export class BinanceConn extends CexConn<BinanceHub> {
     if (!this.weekRead) {
       this.weekRead = true;
       const r = await this.rest('GET', '/fapi/v1/income', { incomeType: 'COMMISSION', startTime: Date.now() - 7 * 86_400_000, limit: 1000 });
-      if (!r.error) for (const x of (r.result as any[]).reverse()) if (this.touched.size < 20) this.touched.add(x.symbol);
+      if (r.error) this.weekRead = false;
+      else for (const x of (r.result as any[]).reverse()) if (this.touched.size < 20) this.touched.add(x.symbol);
     }
     const symbols = new Set([...this.touched, ...[...this.positions.values(), ...this.open.values()].flatMap((x) => (x.coin.includes('/') ? [] : (this.hub.byCoin.get(x.coin)?.symbol ?? [])))]);
     const lists = await pooled([...symbols].slice(0, 30), 5, (symbol) => this.rest('GET', '/fapi/v1/userTrades', { symbol, limit: 100 }));
+    if (!this.weekRead || lists.some((r) => r.error)) this.unread();
     this.filled(lists.flatMap((r) => (r.error ? [] : (r.result as any[]).flatMap((f) => this.fill({ symbol: f.symbol, id: f.id, orderId: f.orderId, buy: f.side === 'BUY', price: f.price, size: f.qty, pnl: f.realizedPnl, fee: f.commission, feeAsset: f.commissionAsset, time: f.time, maker: f.maker, position: f.positionSide }) ?? []))).sort((x, y) => x.time - y.time));
   }
 
@@ -401,7 +410,6 @@ export class BinanceConn extends CexConn<BinanceHub> {
         const margin = was && was.size ? (was.margin * Math.abs(size)) / Math.abs(was.size) : lev > 0 ? value / lev : 0;
         return [[key, { coin: m.coin, size, side: x.ps === 'SHORT' || (x.ps !== 'LONG' && size < 0) ? 'short' : 'long', entry, value, pnl, roe: margin > 0 ? pnl / margin : 0, liquidation: was?.liquidation ?? null, leverage: lev, cross: x.mt !== 'isolated', margin, funding: was?.funding ?? 0 }]];
       }),
-      false,
     );
     this.refresh();
   }
@@ -556,6 +564,14 @@ export class BinanceConn extends CexConn<BinanceHub> {
   }
 
   // ---- what is over ----
+
+  protected async lookUp(m: Market, cid: string): Promise<Seen | null | string> {
+    if (isSpot(m.coin)) return this.spot.lookUp(m, cid);
+    const r = await this.rest('GET', '/fapi/v1/order', { symbol: m.symbol, origClientOrderId: cid });
+    if (r.error) return r.error;
+    const t = this.told(this.listed(r.result));
+    return t && { ...t, avg: num(r.result.avgPrice) };
+  }
 
   protected async past(): Promise<PastOrder[]> {
     const [lists, spot] = await Promise.all([pooled([...this.touched].slice(0, 20), 5, (symbol) => this.rest('GET', '/fapi/v1/allOrders', { symbol, limit: 100 })), this.spot.past()]);

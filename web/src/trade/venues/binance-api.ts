@@ -43,6 +43,7 @@ export const WORDS: Record<string, string> = {
   '-4061': 'The account is in the other position mode, one-way or hedge',
   '-4130': 'Binance keeps one TP and one SL for a whole position: cancel the one there first',
   '-4168': 'Isolated margin is not for an account in multi-assets mode: change that on Binance first',
+  '-4509': 'There is no position on that side for it to guard',
   '-5021': 'The book had too little to fill it at this price',
   '-5022': 'Post only, and it would have crossed the book',
   's-2010': 'Binance refused the order',

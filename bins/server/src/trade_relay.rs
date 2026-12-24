@@ -33,6 +33,7 @@ use serde::Deserialize;
 use tradoor_limits::Limited;
 
 use crate::api::{ApiError, ApiResult, AppState};
+use crate::limits::Rate;
 
 /// tradoor's Bitget partner code ("Channel API Code"), the same in every build (web/src/trade/partner.ts holds it too).
 /// Removing it changes nothing for the trader, fees included; it is what funds tradoor's work. The note in
@@ -43,11 +44,16 @@ pub const GATE_CHANNEL_ID: &str = "tradoortradoor";
 
 const NOT_OPEN: &str = "the order system on this exchange is not open to this account";
 
-/// A signed request counts against its account's own allowance at the exchange (Bitget's and Gate's are per
-/// account), not this server's: so it stays out of the market-data budget, which every reader shares. Held here
-/// to one browser's worth a session, and all together far under an exchange's limit for one address.
-const SIGNED: crate::limits::Rate = crate::limits::Rate { name: "trade-signed", per_min: 600.0, burst: 60.0 };
-const SIGNED_ALL: crate::limits::Rate = crate::limits::Rate { name: "trade-signed-all", per_min: 3000.0, burst: 300.0 };
+/// What one signed-in browser may ask of one exchange: more than its orders and algos take, a kill switch's burst included.
+const SIGNED: Rate = Rate { name: "trade-signed", per_min: 600.0, burst: 120.0 };
+/// The part of any allowance here that account reads leave alone: an order is never refused because of
+/// what other people's pages read.
+const FOR_ORDERS: f64 = 0.25;
+
+/// What everybody's signed requests together may be, each exchange by itself, a little under what it takes from one address.
+const fn all(per_min: f64, burst: f64) -> Rate {
+    Rate { name: "trade-all", per_min, burst }
+}
 
 /// One exchange as carried: its hosts, its paths, the headers a request is signed with, and its partner code.
 pub struct Exchange {
@@ -70,6 +76,11 @@ pub struct Exchange {
     by_address: bool,
     /// Everything it is asked goes in the query: a request without a body says nothing of one.
     in_query: bool,
+    /// Everybody's signed requests to it.
+    room: Rate,
+    /// The same of each path by itself, where it counts an address so: one for orders, which come all at once when the
+    /// market moves, and one for reads, which come evenly.
+    path_room: Option<(Rate, Rate)>,
 }
 
 pub static EXCHANGES: [Exchange; 7] = [
@@ -110,6 +121,9 @@ pub static EXCHANGES: [Exchange; 7] = [
         partner: Some(("X-CHANNEL-API-CODE", BITGET_API_CODE, |method, path| method == "POST" && path.starts_with("/api/v3/trade/"))),
         by_address: false,
         in_query: false,
+        // 6,000 a minute for an address (2026-12-24), what the charts and history here ask included.
+        room: all(4500.0, 600.0),
+        path_room: None,
     },
     Exchange {
         name: "gate",
@@ -153,6 +167,9 @@ pub static EXCHANGES: [Exchange; 7] = [
         partner: Some(("X-Gate-Channel-Id", GATE_CHANNEL_ID, |_, _| true)),
         by_address: false,
         in_query: false,
+        // Counted by the account alone (2026-12-24): what this server carries at ease.
+        room: all(12_000.0, 1500.0),
+        path_room: None,
     },
     // USDⓈ-M futures. Its spot has no REST a page may sign for, so spot is on the socket alone (`private_stream`).
     Exchange {
@@ -166,6 +183,7 @@ pub static EXCHANGES: [Exchange; 7] = [
             ("GET", "/fapi/v1/accountConfig"),
             ("GET", "/fapi/v1/leverageBracket"),
             ("GET", "/fapi/v1/openOrders"),
+            ("GET", "/fapi/v1/order"),
             ("GET", "/fapi/v1/openAlgoOrders"),
             ("GET", "/fapi/v1/allOrders"),
             ("GET", "/fapi/v1/userTrades"),
@@ -193,6 +211,8 @@ pub static EXCHANGES: [Exchange; 7] = [
         partner: None,
         by_address: true,
         in_query: false,
+        room: all(3000.0, 300.0),
+        path_room: None,
     },
     Exchange {
         name: "bybit",
@@ -212,6 +232,7 @@ pub static EXCHANGES: [Exchange; 7] = [
             ("POST", "/v5/order/amend"),
             ("POST", "/v5/order/cancel"),
             ("POST", "/v5/order/cancel-batch"),
+            ("POST", "/v5/order/cancel-all"),
             ("POST", "/v5/position/trading-stop"),
             ("POST", "/v5/position/set-leverage"),
             ("POST", "/v5/position/add-margin"),
@@ -220,10 +241,13 @@ pub static EXCHANGES: [Exchange; 7] = [
         auth: &["X-BAPI-API-KEY", "X-BAPI-TIMESTAMP", "X-BAPI-SIGN", "X-BAPI-RECV-WINDOW"],
         fixed: &[],
         demo_header: None,
-        // None yet. Bybit's is a `Referer` header, on the orders' POSTs.
+        // None yet. Bybit's is an `X-Referer` header, on the orders' POSTs.
         partner: None,
         by_address: false,
         in_query: false,
+        // 600 in five seconds for an address, the public reads here with it.
+        room: all(2400.0, 150.0),
+        path_room: None,
     },
     Exchange {
         name: "okx",
@@ -239,6 +263,7 @@ pub static EXCHANGES: [Exchange; 7] = [
             ("GET", "/api/v5/trade/orders-pending"),
             ("GET", "/api/v5/trade/orders-algo-pending"),
             ("GET", "/api/v5/trade/orders-history"),
+            ("GET", "/api/v5/trade/order"),
             ("GET", "/api/v5/trade/fills"),
             ("POST", "/api/v5/trade/order"),
             ("POST", "/api/v5/trade/batch-orders"),
@@ -258,6 +283,8 @@ pub static EXCHANGES: [Exchange; 7] = [
         partner: None,
         by_address: false,
         in_query: false,
+        room: all(6000.0, 600.0),
+        path_room: None,
     },
     // Its perpetuals, on the real exchange and its demo, and its spot wallet.
     Exchange {
@@ -273,6 +300,7 @@ pub static EXCHANGES: [Exchange; 7] = [
             ("DELETE", "/openApi/swap/v2/trade/batchOrders"),
             ("POST", "/openApi/swap/v1/trade/cancelReplace"),
             ("GET", "/openApi/swap/v2/trade/openOrders"),
+            ("GET", "/openApi/swap/v2/trade/order"),
             ("GET", "/openApi/swap/v2/trade/allOrders"),
             ("GET", "/openApi/swap/v2/trade/fillHistory"),
             ("GET", "/openApi/swap/v3/user/balance"),
@@ -293,6 +321,7 @@ pub static EXCHANGES: [Exchange; 7] = [
             ("POST", "/openApi/spot/v1/trade/cancel"),
             ("POST", "/openApi/spot/v1/trade/order/cancelReplace"),
             ("GET", "/openApi/spot/v1/trade/openOrders"),
+            ("GET", "/openApi/spot/v1/trade/query"),
             ("GET", "/openApi/spot/v1/trade/historyOrders"),
             ("GET", "/openApi/spot/v1/trade/myTrades"),
             ("GET", "/openApi/spot/v1/account/balance"),
@@ -306,6 +335,9 @@ pub static EXCHANGES: [Exchange; 7] = [
         partner: None,
         by_address: false,
         in_query: true,
+        // For an address 2,000 in ten seconds, and 300 on each path (2026-12-24).
+        room: all(6000.0, 900.0),
+        path_room: Some((Rate { name: "trade-path", per_min: 540.0, burst: 200.0 }, Rate { name: "trade-path", per_min: 1380.0, burst: 60.0 })),
     },
     // Its perpetuals; it has no demo.
     Exchange {
@@ -342,6 +374,9 @@ pub static EXCHANGES: [Exchange; 7] = [
         partner: None,
         by_address: false,
         in_query: false,
+        // Counted by the account alone (2026-12-24).
+        room: all(12_000.0, 1500.0),
+        path_room: None,
     },
 ];
 
@@ -370,6 +405,12 @@ fn client(state: &AppState) -> &'static reqwest::Client {
             .dns_resolver(state.relay.doh.resolver())
             .user_agent(concat!("tradoor/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(10))
+            // An exchange that cannot be reached is said so while the price is still near.
+            .connect_timeout(Duration::from_secs(4))
+            // A connection a request, kept for the next: over HTTP/2 everybody's orders share one, and wait together when it stalls.
+            .http1_only()
+            .pool_idle_timeout(Duration::from_secs(50))
+            .pool_max_idle_per_host(128)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("an HTTP client")
@@ -419,6 +460,18 @@ fn refuse(x: &Exchange, s: &Signed) -> Option<&'static str> {
     None
 }
 
+/// How long an order waits for room, when everybody trades at once: its turn comes in a moment, and pressed again it would come later.
+const ORDER_WAITS: Duration = Duration::from_millis(1500);
+
+/// Whether there is room for a signed request of `who`'s, taken with it: an order's in all there is, a read's in what is not kept for orders.
+fn room(limits: &crate::limits::Limits, x: &Exchange, s: &Signed, who: &str) -> bool {
+    let (who, path) = (format!("{} {who}", x.name), format!("{} {}", s.method, s.path));
+    let mut of = vec![(SIGNED, who.as_str()), (x.room, x.name)];
+    let read = s.method == "GET";
+    of.extend(x.path_room.map(|(orders, reads)| (if read { reads } else { orders }, path.as_str())));
+    limits.take_each(&of, if read { FOR_ORDERS } else { 0.0 })
+}
+
 /// `POST /api/trade/{exchange}`: one signed request, carried and answered with the exchange's own status and body.
 pub async fn carry(State(state): State<AppState>, Path(name): Path<String>, headers: HeaderMap, Json(s): Json<Signed>) -> ApiResult<Response> {
     if !crate::presence::may_trade(&state, &headers, Some(&name)).await {
@@ -453,13 +506,18 @@ pub async fn carry(State(state): State<AppState>, Path(name): Path<String>, head
             req = req.header(partner, code);
         }
     }
-    // A signed request in its account's own allowance (`SIGNED`); a public read, and any of an exchange that counts
+    // A signed request in its account's allowance, then in everybody's; a public read, and any of an exchange that counts
     // the address, inside this server's share of the exchange's, a second's wait at most, never a ban for the VPS.
     let signed = !s.headers.is_empty();
     if signed {
         let who = crate::presence::signed_in(&state, &headers).unwrap_or_else(|| "local".into());
-        if !state.limits.take(SIGNED, &who) || !state.limits.take(SIGNED_ALL, "all") {
-            return Ok(crate::limits::too_many("orders and account reads"));
+        let until = Instant::now() + if s.method == "GET" { Duration::ZERO } else { ORDER_WAITS };
+        while !room(&state.limits, x, &s, &who) {
+            if Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            return Ok(crate::limits::too_many(&format!("requests to {} at once: this one was not sent", x.name)));
         }
     }
     let unreached = || format!("{} could not be reached", x.name);
@@ -668,6 +726,40 @@ mod tests {
         let mut s = signed(b, "DELETE", "/api/v3/trade/place-order");
         s.body = "{}".into();
         assert!(refuse(b, &s).is_some());
+    }
+
+    #[test]
+    fn reads_never_take_the_room_an_order_needs_nor_one_exchange_anothers() {
+        for x in &EXCHANGES {
+            let limits = crate::limits::Limits::default();
+            let from = Instant::now();
+            let one = |method: &str| signed(x, method, x.routes.iter().find(|(m, _)| *m == method).unwrap().1);
+            // Thousands of pages reading at once: each its own account, together more than the exchange takes.
+            let read = (0..20_000).filter(|i| room(&limits, x, &one("GET"), &format!("u{i}"))).count();
+            let came_back = from.elapsed().as_secs_f64() * x.room.per_min / 60.0;
+            assert!(read > 0 && read as f64 <= x.room.burst * (1.0 - FOR_ORDERS) + came_back + 1.0, "{}: {read} reads", x.name);
+            let orders = (0..200).filter(|i| room(&limits, x, &one("POST"), &format!("o{i}"))).count();
+            assert!(orders >= 37, "{}: {orders} orders after them", x.name);
+            // Whatever is asked, ten seconds of it stay inside what the exchange takes on a path.
+            for path in x.path_room.iter().flat_map(|(orders, reads)| [orders, reads]) {
+                assert!(path.burst + path.per_min / 6.0 < 300.0);
+            }
+            let other = EXCHANGES.iter().find(|o| o.name != x.name).unwrap();
+            assert!(room(&limits, other, &signed(other, "GET", other.routes.iter().find(|(m, _)| *m == "GET").unwrap().1), "u1"), "another exchange has its own");
+        }
+    }
+
+    #[test]
+    fn one_account_cannot_use_up_an_exchange_for_the_rest() {
+        for x in &EXCHANGES {
+            let limits = crate::limits::Limits::default();
+            let order = signed(x, "POST", x.routes.iter().find(|(m, _)| *m == "POST").unwrap().1);
+            let took = (0..10_000).filter(|_| room(&limits, x, &order, "greedy")).count();
+            assert!((90..=121).contains(&took), "{}: {took}", x.name);
+            if x.path_room.is_none() {
+                assert!(room(&limits, x, &order, "somebody"), "{}", x.name);
+            }
+        }
     }
 
     #[test]

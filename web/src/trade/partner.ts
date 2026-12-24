@@ -21,7 +21,7 @@ export const PARTNER = {
   /** Binance's API link id, `x-{code}` before an order's own id; one for futures, one for spot. None yet. */
   binance: '',
   binanceSpot: '',
-  /** Bybit's partner code: the `Referer` header on REST and on WebSocket orders. None yet. */
+  /** Bybit's partner code: the `X-Referer` header on REST (a page may not set `Referer`), `Referer` in a WebSocket order's own header. None yet. */
   bybit: '',
   /** OKX's code: `tag` on every order. None yet. */
   okx: '',

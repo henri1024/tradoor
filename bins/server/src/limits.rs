@@ -106,6 +106,11 @@ impl Limits {
         self.take_at(rate, key, Instant::now())
     }
 
+    /// Takes one of each, or of none where one of them has none: `keep` is the share of a burst left there for what matters more.
+    pub fn take_each(&self, wanted: &[(Rate, &str)], keep: f64) -> bool {
+        self.take_each_at(wanted, keep, Instant::now())
+    }
+
     /// Takes one of what everyone together may ask of `host`, for `address`: false
     /// when it has had its part, before any of the others' is spent, or when all is.
     pub fn take_shared(&self, rate: Rate, host: &str, address: Option<&str>) -> bool {
@@ -118,20 +123,30 @@ impl Limits {
     }
 
     fn take_at(&self, rate: Rate, key: &str, now: Instant) -> bool {
+        self.take_each_at(&[(rate, key)], 0.0, now)
+    }
+
+    fn take_each_at(&self, wanted: &[(Rate, &str)], keep: f64, now: Instant) -> bool {
         let Ok(mut buckets) = self.buckets.lock() else { return true };
         if buckets.len() > PRUNE_AT {
             buckets.retain(|_, b| now.duration_since(b.at).as_secs_f64() < IDLE_SECS);
         }
-        let b = buckets.entry((rate.name, key.to_string())).or_insert(Bucket { tokens: rate.burst, at: now });
-        let elapsed = now.duration_since(b.at).as_secs_f64();
-        b.tokens = (b.tokens + elapsed * rate.per_min / 60.0).min(rate.burst);
-        b.at = now;
-        if b.tokens >= 1.0 {
-            b.tokens -= 1.0;
-            true
-        } else {
-            false
+        let mut room = true;
+        for (rate, key) in wanted {
+            let b = buckets.entry((rate.name, key.to_string())).or_insert(Bucket { tokens: rate.burst, at: now });
+            let elapsed = now.duration_since(b.at).as_secs_f64();
+            b.tokens = (b.tokens + elapsed * rate.per_min / 60.0).min(rate.burst);
+            b.at = now;
+            room &= b.tokens >= 1.0 + keep * rate.burst;
         }
+        if room {
+            for (rate, key) in wanted {
+                if let Some(b) = buckets.get_mut(&(rate.name, key.to_string())) {
+                    b.tokens -= 1.0;
+                }
+            }
+        }
+        room
     }
 
     /// A place among `max` open streams of `kind` for `key`, or None when all are taken.

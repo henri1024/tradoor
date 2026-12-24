@@ -50,6 +50,20 @@ test('an entry’s TP / SL goes with it, at the mark price', async () => {
   assertEquals([o.positionSide, o.type, o.reduceOnly], ['BOTH', 'LIMIT', undefined]);
 });
 
+test('an order not from here is read from the list as well: the stream does not say whether it only closes', async () => {
+  const r = rig('bingx');
+  let read = 0;
+  r.c.readOpen = async () => void read++;
+  const push = (i: string, c: string) => r.c.hear({ e: 'ORDER_TRADE_UPDATE', E: 1, T: 1, o: { s: 'BTC-USDT', S: 'BUY', o: 'LIMIT', q: '0.002', p: '44000', x: 'NEW', X: 'NEW', i, l: '0', z: '0', L: '0', n: '0', N: 'USDT', T: 1, c, sp: '0', ps: 'BOTH', rp: '0' } });
+  push('900', '');
+  await new Promise((ok) => setTimeout(ok, 400));
+  assertEquals([r.state().orders.some((o) => o.price === 44_000), read], [true, 1]);
+  // Heard of already, it is not read each time.
+  push('900', '');
+  await new Promise((ok) => setTimeout(ok, 400));
+  assertEquals(read, 1);
+});
+
 test('an order moved is the same order here, and the old one’s end is no news', async () => {
   const r = rig('bingx');
   r.order(rest);
@@ -101,18 +115,18 @@ test('off and not on again is said, and the order is gone here too', async () =>
   assertEquals(r.state().orders, []);
 });
 
-test('more had filled than was known when it moved: the new order gives that back', async () => {
+test('an order filled in part is moved in two steps, and the new one is for what its cancel says was left', async () => {
   const r = rig('bingx');
   // 0.004 of 0.01 filled as far as tradoor knew; 0.006 by the time BingX took the old one off.
-  answers(r, /cancelReplace/, [moved({ cancelResult: 'true', replaceResult: 'true', cancelResponse: { orderId: '1', executedQty: '0.0060' }, newOrderResponse: { orderId: '2' } })]);
+  answers(r, /trade.order$/, [moved({ order: { orderId: '1', executedQty: '0.0060' } }), moved({ order: { orderId: '2' } })]);
   r.order({ ...rest, filled: 0.004 });
   assertEquals(await r.c.move(r.state().orders[0]!, 44_100), null);
-  assertEquals(r.asked().map((s) => [s.rows[0].cancelOrderId, s.rows[0].quantity]), [['1', '0.0060'], ['2', '0.0040']]);
+  assertEquals(r.asked().map((s) => [s.rows[0].orderId, s.rows[0].quantity]), [['1', undefined], [undefined, '0.0040']]);
 });
 
 test('either of the two shapes its pages show a move’s answer in is read', () => {
   const ok = movedOf({ error: null, result: { cancelResult: { code: 0, msg: '', result: true }, openResult: { code: 0, msg: '', result: true }, orderOpenResponse: { orderId: '9' }, orderCancelResponse: { orderId: '8', executedQty: '0.5' } } });
-  assertEquals([ok.off, ok.on, ok.id, ok.filled, ok.why], [true, true, '9', 0.5, null]);
+  assertEquals([ok.off, ok.on, ok.id, ok.why], [true, true, '9', null]);
   assertEquals(movedOf({ error: null, result: { cancelResult: 'true', replaceResult: 'true', newOrderResponse: { orderId: '9' } } }).on, true);
   const none = movedOf({ error: null, result: {} });
   assert(!none.on && unanswered(none.why!), 'an answer that says nothing leaves it open');
@@ -248,12 +262,12 @@ test('spot: an order moved stays the same one, and a fill on the stream is the w
   assertEquals(r.state().fills.map((f) => [f.dir, f.size, f.crossed, f.cloid, Number(f.fee.toFixed(4))]), [['Buy', 0.004, false, 'td1', 0.1764]]);
 });
 
-test('spot: more had filled than was known when it moved: the new order gives that back', async () => {
+test('spot: an order filled in part is moved in two steps, the new one for what was left', async () => {
   const r = rig('bingx');
-  answers(r, /spot.*cancelReplace/, [moved({ cancelResult: 'true', replaceResult: 'true', cancelResponse: { orderId: '1', executedQty: '0.0060' }, newOrderResponse: { orderId: '2' } })]);
+  answers(r, /spot.*(trade.order|cancel)$/, [moved({ orderId: '1', executedQty: '0.0060' }), moved({ orderId: '2' })]);
   r.order({ ...rest, spot: true, filled: 0.004 });
   assertEquals(await r.c.move(r.state().orders[0]!, 44_100), null);
-  assertEquals(r.asked().map((s) => [s.rows[0].cancelOrderId, Number(s.rows[0].quantity)]), [['1', 0.006], ['2', 0.004]]);
+  assertEquals(r.asked().map((s) => [s.rows[0].orderId, Number(s.rows[0].quantity ?? 0)]), [['1', 0], [undefined, 0.004]]);
 });
 
 test('funding is what each settlement paid', () => {

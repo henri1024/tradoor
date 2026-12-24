@@ -1,0 +1,121 @@
+/** An account of `cex.ts` on a pretend exchange (`cex.world.ts`), read once and followed: what the random tests set out from. */
+import { unanswered } from './common.ts';
+import { venue, type Name } from './cex.harness.ts';
+import { DIALECTS } from './cex.dialects.ts';
+import { Clock, Exchange, Net, put, q8, rng, SIDES, type Nature, type Side } from './cex.world.ts';
+
+/** What is each exchange's own. */
+export const OWN: Record<Name, Partial<Nature>> = {
+  // Nothing says which of the two it does.
+  binance: { stays: true },
+  bybit: { keepsId: true },
+  okx: {},
+  bingx: { keepsId: true },
+  bitunix: { lag: 1500 },
+};
+export const CALM: Nature = { hedge: false, tidy: true, stays: false, keepsId: false, lag: 0, latency: [5, 40], refuse: 0, lose: 0, miss: 0, hang: 0, thin: 0.25 };
+/** A line that loses requests and answers, and takes up to a second each way. */
+export const ROUGH: Partial<Nature> = { latency: [10, 900], lose: 0.04, miss: 0.04, hang: 0.01, thin: 0.5, refuse: 0.03 };
+
+export interface Trip {
+  c: any;
+  hub: any;
+  x: Exchange;
+  net: Net;
+  clock: Clock;
+  problems: string[];
+  notes: string[];
+  until: <T>(p: Promise<T>) => Promise<T>;
+  price: (to: number) => void;
+}
+
+/** An account on a pretend exchange, its lines up and read once. */
+export async function open(name: Name, seed: number, nature: Nature): Promise<Trip & { close: () => void }> {
+  const clock = new Clock();
+  const x = new Exchange(clock, nature, rng(seed));
+  const net = new Net(clock, x);
+  net.dialect = new DIALECTS[name as keyof typeof DIALECTS](x, net);
+  const undo = put(clock, net);
+  const problems: string[] = [];
+  /** What the exchange undid after taking it, as the person is told. */
+  const notes: string[] = [];
+  const env = {
+    say: (m: any) => m.t === 'state' && watch(m.state),
+    secret: async () => new TextEncoder().encode('{"k":"key","s":"secret","p":"pass"}'),
+    activity: (_: string, what: string) => (state: string, detail: string, late?: boolean) => void (late && notes.push(`${what}: ${detail}`)),
+    auth: () => ({}),
+  };
+  const { hub, conn } = venue(name, env);
+  const c = conn();
+
+  // What is shown never goes back: an order gone stays gone, a position's sizes come in the order they were.
+  const gone = new Map<number, string>();
+  const risen = new Map<number, { at: number; as: string; what: string }>();
+  // How long a list that was late on its way may be believed before another puts it right.
+  const soon = nature.lose ? 5_000 : nature.latency[1];
+  const words = (o: any) => `${o.kind} ${o.trigger ?? o.price}`;
+  let shown = new Map<number, string>();
+  const at: Record<Side, number> = { long: 0, short: 0 };
+  const watch = (st: any) => {
+    const now = new Map<number, string>(st.orders.map((o: any) => [o.oid, words(o)]));
+    for (const [id, what] of shown) if (!now.has(id)) gone.set(id, what), risen.delete(id);
+    const held = (o: any) => [...x.algos.values()].some((a) => (a.tp ?? a.sl)!.trigger === o.trigger || a.sl?.trigger === o.trigger) || [...x.orders.values()].some((y) => o.trigger === null && y.price === o.price);
+    for (const o of st.orders) if (gone.get(o.oid) === words(o) && !held(o)) risen.has(o.oid) || risen.set(o.oid, { at: clock.now, as: words(o), what: `${time()}: an order gone came back: ${words(o)}` });
+    for (const [id, r] of risen) if (now.get(id) !== r.as) risen.delete(id);
+    else if (clock.now - r.at > soon) problems.push(r.what), risen.delete(id), gone.delete(id);
+    shown = now;
+    for (const side of SIDES) {
+      const size = q8(Math.abs(st.positions.find((p: any) => p.size > 0 === (side === 'long'))?.size ?? 0));
+      const was = x.sizes[side];
+      const i = was.findIndex((v, k) => k >= at[side] && v === size);
+      if (i >= 0) {
+        // A list may be ahead of a push still on its way: that push is of before, and the next puts it right.
+        if (back[side] && clock.now - back[side]!.at > soon) problems.push(back[side]!.what);
+        back[side] = null;
+        at[side] = i;
+      } else back[side] ??= { at: clock.now, what: `${time()}: the ${side} went back to ${size}, after ${was[at[side]]}` };
+    }
+  };
+  const back: Record<Side, { at: number; what: string } | null> = { long: null, short: null };
+  const time = () => `${((clock.now - 1_766_534_400_000) / 1000).toFixed(2)} s`;
+
+  const quote = () => {
+    for (const [coin, by] of [['BTC', hub.bySymbol], ['BTC/USDT', hub.spotBySymbol]] as const) {
+      const m = hub.byCoin.get(coin);
+      if (m && by.size) hub.quote(m, x.bid, x.ask);
+      if (m && coin === 'BTC') hub.mark(m, x.mark);
+    }
+  };
+  const price = (to: number) => {
+    x.move(to);
+    clock.set(quote, net.delay());
+  };
+  const until = async <T>(p: Promise<T>): Promise<T> => {
+    let over: { v: T } | { e: unknown } | null = null;
+    p.then((v) => (over = { v }), (e) => (over = { e }));
+    for (let i = 0; i < 4800 && !over; i++) await clock.advance(25);
+    if (!over) throw new Error('never answered in two minutes');
+    if ('e' in over) throw (over as { e: unknown }).e;
+    return (over as { v: T }).v;
+  };
+  hub.followed = new Set(['BTC', 'BTC/USDT']);
+  hub.add(c);
+  quote();
+  for (let i = 0; i < 1800 && !c.loaded; i++) await clock.advance(50);
+  if (!c.loaded) throw new Error(`${name} never read the account`);
+  await clock.advance(1500);
+
+  // Each order's own answer against what became of it: taken when it said so, not there when it said no.
+  const send = c.send.bind(c);
+  c.send = async (asks: any[]) => {
+    const no: (string | null)[] = await send(asks);
+    asks.forEach((a, i) => {
+      const there = x.all.find((o) => o.cid === a.id);
+      const taken = no[i] === null || /^The entry filled/.test(no[i]!);
+      if (taken && !there) problems.push(`${time()}: said to be taken, and the exchange never had it: ${a.buy ? 'buy' : 'sell'} ${a.size} @${a.price}`);
+      if (!taken && !unanswered(no[i]!) && there && there.why !== 'cross') problems.push(`${time()}: refused ("${no[i]}"), and the exchange has it: ${a.buy ? 'buy' : 'sell'} ${a.size} @${a.price}`);
+    });
+    return no;
+  };
+  return { c, hub, x, net, clock, problems, notes, until, price, close: () => (c.unsubscribe(), undo()) };
+}

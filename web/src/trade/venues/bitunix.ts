@@ -13,7 +13,7 @@
  */
 import type { AccountRef, FundingPay, Network, OpenOrder, PastOrder } from '../protocol';
 import { Api, GONE, HOSTS, KEY_REFUSED, login, loginRefusal, refusal, type Answer, type Op, type Params } from './bitunix-api';
-import { CexConn, CexHub, chunks, fixed, keepKey, pooled, px, qty, type Ask, type Creds, type Held, type Leg, type Market, type Ref, type StopAsk, type Told, type ToldFill } from './cex';
+import { CexConn, CexHub, chunks, fixed, keepKey, onStep, pooled, px, qty, type Ask, type Creds, type Held, type Leg, type Market, type Ref, type Seen, type StopAsk, type Told, type ToldFill } from './cex';
 import { num, ownFault, TF_MS, throttle, unanswered, type Candle, type Env } from './common';
 import { Feed, Line, loggedIn, Reach } from './reach';
 
@@ -153,7 +153,12 @@ export class BitunixConn extends CexConn<BitunixHub> {
   private lastFill = new Map<string, { at: number; price: number }>();
   private filledTo = 0;
   /** A move takes what is left of an order, not its whole size: found out on the first one filled in part. */
-  private takesLeft = false;
+  private takesLeft: boolean | null = null;
+  get childAnew(): boolean {
+    return this.takesLeft !== false;
+  }
+  /** Orders the stream told of that only the list says enough of, and how often it was read for them. */
+  private unlisted = new Map<string, number>();
   private openSoon = throttle(120, () => void this.readOpen().catch(() => {}));
   private fillsSoon = throttle(150, () => void this.readFills().catch(() => {}));
 
@@ -175,6 +180,8 @@ export class BitunixConn extends CexConn<BitunixHub> {
       up: () => {
         this.user.tell({ op: 'subscribe', args: ['order', 'position', 'balance', 'tpsl'].map((ch) => ({ ch })) });
         void this.snapshot();
+        // What happened just before the line was up, its lists may not have yet, and nothing tells it again.
+        setTimeout(() => this.user.live && void this.snapshot(), this.lag + 100);
       },
       down: (why, first) => {
         // Refused, the key is asked about once a minute; else the account is read until the stream is there.
@@ -206,27 +213,29 @@ export class BitunixConn extends CexConn<BitunixHub> {
     return { error: null, result: all };
   }
 
-  protected async readAccount(quiet = true) {
+  protected async readAccount(quiet = true): Promise<boolean> {
+    const asked = this.asking();
     const [a, p] = await Promise.all([this.api.ask('account', { marginCoin: 'USDT' }, quiet), this.api.ask('positions', {}, quiet)]);
-    this.readFigures(a, p);
+    const known = this.readFigures(a, p, asked);
     // A position first seen here: its TP / SL could not be told before.
     if ([...this.exitRows.values()].some((e) => this.held1(e.pid) && ![...this.open.keys()].some((id) => id.startsWith(`p${e.id}:`)))) this.openSoon();
+    return known;
   }
 
-  private readFigures(a: Answer, p: Answer): boolean {
+  private readFigures(a: Answer, p: Answer, asked: number): boolean {
     const x = (Array.isArray(a.result) ? a.result.find((r: any) => r.marginCoin === 'USDT') ?? a.result[0] : a.result) ?? {};
     if (!a.error) this.setHedge(x.positionMode === 'HEDGE');
     if (!p.error) {
       this.pids.clear();
       const rows = new Map(((p.result ?? []) as any[]).flatMap((r) => this.held(r)));
-      for (const [key, h] of this.fresh(this.heardSizes)) {
+      for (const [key, h] of this.fresh(this.heardSizes, asked)) {
         const now = this.positions.get(key);
         if ((rows.get(key)?.size ?? 0) === h.size || (h.size && now?.size !== h.size)) continue;
         if (h.size) rows.set(key, now!), this.pids.set(key, h.pid);
         else rows.delete(key), this.pids.delete(key);
         this.catchUp();
       }
-      this.hold([...rows], true);
+      this.hold([...rows], { asked });
     }
     if (!a.error) {
       const [cross, locked] = [num(x.crossUnrealizedPNL), num(x.frozen) + num(x.margin)];
@@ -263,11 +272,11 @@ export class BitunixConn extends CexConn<BitunixHub> {
   private pidOf = (m: Market, p: { side: 'long' | 'short' }): string | undefined => this.pids.get(this.keyOf(m.symbol, p.side));
 
   protected async readAll(): Promise<boolean> {
-    const asked = this.pushes;
+    const asked = this.asking();
     const [a, p, open, exits] = await Promise.all([this.api.ask('account', { marginCoin: 'USDT' }), this.api.ask('positions'), this.pages('open', {}, (r) => r?.orderList), this.pages('exits', {}, (r) => r)]);
     const no = [a, p, open, exits].find((x) => x.error)?.error;
     if (no) this.complain(no);
-    const known = this.readFigures(a, p);
+    const known = this.readFigures(a, p, asked);
     this.listed(open, exits, asked);
     void this.readFills().catch(() => {});
     return known && !open.error && !exits.error;
@@ -275,8 +284,9 @@ export class BitunixConn extends CexConn<BitunixHub> {
 
   /** The open orders and the TP / SL alone. */
   private async readOpen() {
-    const asked = this.pushes;
+    const asked = this.asking();
     const [open, exits] = await Promise.all([this.pages('open', {}, (r) => r?.orderList), this.pages('exits', {}, (r) => r)]);
+    if (open.error || exits.error) this.unread();
     this.listed(open, exits, asked);
   }
 
@@ -290,20 +300,23 @@ export class BitunixConn extends CexConn<BitunixHub> {
     if (!open.error) {
       this.carried.clear();
       take((open.result as any[]).flatMap((o) => this.told(o) ?? []), (o) => o.trigger === null);
+      for (const [id, tries] of this.unlisted) this.open.has(id) || tries > 5 ? this.unlisted.delete(id) : this.unlisted.set(id, tries + 1);
+      if (this.unlisted.size) this.catchUp();
     }
     if (!exits.error) {
       this.exitRows = new Map((exits.result as any[]).map((x) => [String(x.id), exitOf(x)]));
-      for (const [id, h] of this.fresh(this.heardExits)) h.e ? this.exitRows.set(id, h.e) : this.exitRows.delete(id);
+      for (const [id, h] of this.fresh(this.heardExits, asked)) h.e ? this.exitRows.set(id, h.e) : this.exitRows.delete(id);
       take([...this.exitRows.values()].flatMap((e) => this.toldExit(e, 'NEW')), (o) => o.trigger !== null);
     }
   }
 
   /** What was heard so lately that a list may not have it yet. */
-  private fresh<T extends { at: number }>(heard: Map<string, T>): [string, T][] {
-    for (const [key, h] of heard) if (Date.now() - h.at >= this.lag) heard.delete(key);
-    return [...heard];
+  private fresh<T extends { at: number }>(heard: Map<string, T>, asked: number): [string, T][] {
+    for (const [key, h] of heard) if (Date.now() - h.at >= 60_000) heard.delete(key);
+    return [...heard].filter(([, h]) => h.at > this.asOf(asked));
   }
 
+  protected override behind = () => this.catchUp();
   /** The lists and the stream say different things: read once more when the lists have surely caught up. */
   private catchUp() {
     this.again ||= setTimeout(() => {
@@ -328,7 +341,7 @@ export class BitunixConn extends CexConn<BitunixHub> {
   private async readFills() {
     const startTime = this.filledTo ? this.filledTo - 60_000 : Date.now() - 7 * 86_400_000;
     const r = await this.pages('fills', { startTime }, (x) => x?.tradeList);
-    if (r.error) return;
+    if (r.error) return this.unread();
     this.filled((r.result as any[]).flatMap((f) => this.fill(f) ?? []).sort((a, b) => a.time - b.time));
     this.filledTo = this.state.fills.reduce((t, f) => Math.max(t, f.time), this.filledTo);
     // The stream tells of a fill before the list has it: read again until it does.
@@ -371,11 +384,16 @@ export class BitunixConn extends CexConn<BitunixHub> {
       this.refresh();
     }
     // One made elsewhere: the stream leaves out what it reduces, so it is read from the list.
-    if (!was && !sent) return isOpen(plain(d.orderStatus)) ? this.openSoon() : undefined;
+    if (!was && !sent) {
+      // Over before a list showed it: one from a moment before is not to bring it on.
+      if (!isOpen(plain(d.orderStatus))) return this.unlisted.delete(id), this.forget(id);
+      this.unlisted.set(id, 0);
+      return this.openSoon();
+    }
     const t = this.told(d);
     if (!t) return;
     if (!t.open && !this.asked.has(id) && t.order.status !== 'filled') {
-      if (t.order.tif === 'Ioc') t.why = 'what did not fill at once was cancelled';
+      if (t.order.tif === 'Ioc' || t.order.kind === 'Market') t.why = 'what did not fill at once was cancelled';
       else if (t.order.tif === 'Alo' && !filled && sent && Date.now() - sent.at < 5_000) t.why = 'post only, and it would have crossed the book';
     }
     this.tell([t]);
@@ -404,7 +422,7 @@ export class BitunixConn extends CexConn<BitunixHub> {
     const price = last && Date.now() - last.at < 3_000 ? last.price : (this.hub.marks[m.coin] ?? 0) - (size ? pnl / size : 0);
     const entry = was && amount <= before ? was.entry : amount ? (before * (was?.entry ?? 0) + (amount - before) * price) / amount : 0;
     if (amount && !(entry > 0)) return;
-    this.hold([[key, { coin: m.coin, size, side, entry, value: Math.abs(size * entry + pnl), pnl, roe: margin > 0 ? pnl / margin : 0, liquidation: was?.liquidation ?? null, leverage, cross: d.marginMode !== 'ISOLATION', margin, funding: num(d.funding) }]], false);
+    this.hold([[key, { coin: m.coin, size, side, entry, value: Math.abs(size * entry + pnl), pnl, roe: margin > 0 ? pnl / margin : 0, liquidation: was?.liquidation ?? null, leverage, cross: d.marginMode !== 'ISOLATION', margin, funding: num(d.funding) }]]);
   }
 
   private heardExit(d: any) {
@@ -506,12 +524,35 @@ export class BitunixConn extends CexConn<BitunixHub> {
     const to = (n: number) => this.api.ask('move', { symbol: r.m.symbol, ...(r.id ? { orderId: r.id } : { clientId: r.cid! }), qty: qty(r.m, n), price: px(r.m, price), ...legs });
     const { error } = await to(partly && this.takesLeft ? left : size);
     if (!this.streaming()) void this.snapshot();
-    if (error || !partly || this.takesLeft) return error;
-    // Its page does not say whether a size is the order's whole one or what is left of it: looked at, and put right.
-    const now = await this.api.ask('detail', r.id ? { orderId: r.id } : { clientId: r.cid! });
-    if (now.error || !now.result || num(now.result.qty) <= size + r.m.step / 2) return null;
-    this.takesLeft = true;
-    return (await to(left)).error;
+    if (error || this.takesLeft === false) return error;
+    // Its page does not say whether a size is the order's whole one or what is left of it, and more may have filled on
+    // the way: looked at once it is there, while nobody waits for it, and put right.
+    const mark = {};
+    const key = r.id ?? r.cid!;
+    this.looking.set(key, mark);
+    void this.sizeOf(r, price, size, partly, to, () => this.looking.get(key) === mark).finally(() => this.looking.get(key) === mark && this.looking.delete(key));
+    return null;
+  }
+
+  /** Orders moved whose size is still to be looked at, each with its last move: a later one looks for itself. */
+  private looking = new Map<string, object>();
+  private async sizeOf(r: Ref, price: number, size: number, partly: boolean, to: (n: number) => Promise<Answer>, last: () => boolean): Promise<void> {
+    let no: string | null = null;
+    for (const ms of [100, 300, 300, 600, 1_000, 2_000]) {
+      await new Promise((ok) => setTimeout(ok, ms));
+      if (!last()) return;
+      const { result: now } = await this.api.ask('detail', r.id ? { orderId: r.id } : { clientId: r.cid! });
+      if (!last()) return;
+      if (!now || num(now.price) !== num(px(r.m, price))) continue;
+      if (!isOpen(plain(now.status))) return;
+      if (num(now.qty) <= size + r.m.step / 2) return void (partly && this.takesLeft === null && (this.takesLeft = false));
+      this.takesLeft = true;
+      const rest = onStep(r.m, size - num(now.tradeQty));
+      // Refused, it is looked at and asked for again; put right, it is looked at once more.
+      no = await this.shift(r, async (x) => (!last() ? null : rest >= r.m.minQty ? (await to(rest)).error : (await this.drop([x]))[0]!));
+      if (no && /no such order/i.test(no)) return;
+    }
+    if (no) this.complain(`Bitunix made your ${r.m.coin} order larger than ${size} as it was moved, and it could not be put right: ${no}`, 60_000);
   }
 
   protected async drop(refs: Ref[]): Promise<(string | null)[]> {
@@ -560,7 +601,11 @@ export class BitunixConn extends CexConn<BitunixHub> {
     const now = this.exitRows.get(row.id);
     // Gone altogether, with its position or by another hand.
     if (!now) return GONE;
-    if (!no && Object.keys(legsOf(now.legs)).every((k) => k in left)) return null;
+    if (!no && Object.keys(legsOf(now.legs)).every((k) => k in left)) {
+      // Read as gone: a list from a moment before does not bring it back.
+      for (const leg of LEGS) if (!(`${leg}Price` in left)) this.forget(`p${row.id}:${leg}`);
+      return null;
+    }
     const on = async (legs: Legs) => (await this.api.ask(...this.exitWords({ pid: row.pid, symbol: row.symbol }, legs))).error;
     return this.swap(() => this.dropExit(m, row.id), () => on(left), () => on(row.legs));
   }
@@ -591,14 +636,13 @@ export class BitunixConn extends CexConn<BitunixHub> {
     if (no && !unanswered(no)) {
       // One made or gone since the list was read, or told with the position's size: read again, and asked the other way.
       await this.readOpen();
-      const now = whole(Math.abs(p.size) * 0.999);
+      const now = whole(Infinity) ?? whole(Math.abs(p.size) * 0.999);
       if (now?.id !== row?.id) no = await set((row = now));
     }
     if (no) return no;
     // A part that had come to be all of the position gives way, once the new one stands.
     const old = [tp !== null ? there.tp : undefined, sl !== null ? there.sl : undefined].filter((l): l is Leg => !!l && !l.order.positionTpsl && l.id.slice(1, -3) !== row?.id);
-    if (old.length) await this.drop(old.map((l) => ({ m, id: l.id, cid: null, order: l.order })));
-    return null;
+    return old.length ? this.standIn(m, old) : null;
   }
 
   protected async addExit(m: Market, p: Held, tp: boolean, at: number, size: number): Promise<string | null> {
@@ -621,6 +665,13 @@ export class BitunixConn extends CexConn<BitunixHub> {
   }
 
   // ---- what is over ----
+
+  protected async lookUp(_: Market, cid: string): Promise<Seen | null | string> {
+    const r = await this.api.ask('detail', { clientId: cid });
+    if (r.error) return r.error;
+    const t = r.result?.orderId ? this.told(r.result) : null;
+    return t && { ...t, avg: num(r.result.avgPrice) };
+  }
 
   protected async past(): Promise<PastOrder[]> {
     // Those cancelled are a list of their own.

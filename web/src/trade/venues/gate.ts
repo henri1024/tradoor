@@ -559,10 +559,12 @@ export class GateConn implements Conn {
     this.uid ||= got.uid;
     await this.listen(sock);
     clearInterval(this.ping);
+    let n = 0;
     this.ping = setInterval(() => {
       if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify({ time: now(), channel: 'futures.ping' }));
-      // The figures Gate pushes no change for (a price moving the P&L): read every 15 s.
-      this.refresh();
+      // The figures Gate pushes no change for (a price moving the P&L): read every 15 s, or every minute with nothing
+      // held or open, as everybody's reads go through tradoor's server.
+      if (this.state.positions.length || this.state.orders.length || ++n % 4 === 0) this.refresh();
     }, 15_000) as unknown as number;
     this.readyNow();
     void this.snapshot();

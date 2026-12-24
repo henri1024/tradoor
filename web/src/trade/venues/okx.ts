@@ -12,8 +12,9 @@
  */
 import { PARTNER } from '../partner';
 import { isSpot, spotPair, type AccountRef, type FundingPay, type Network, type OpenOrder, type PastOrder, type Tif } from '../protocol';
-import { chunks, CexConn, CexHub, clientId, decimals, keepKey, pooled, px, qty, type Ask, type Creds, type Held, type Leg, type Market, type Ref, type StopAsk, type Told, type ToldFill } from './cex';
-import { num, ownFault, type Candle, type Env } from './common';
+import { midOf } from '../reprice';
+import { chunks, CexConn, CexHub, clientId, decimals, keepKey, pooled, px, qty, type Ask, type Creds, type Held, type Leg, type Market, type Ref, type Seen, type StopAsk, type Told, type ToldFill } from './cex';
+import { num, ownFault, unanswered, type Candle, type Env } from './common';
 import { Feed, Line, loggedIn, Reach } from './reach';
 import { hmac256b64, type Carried } from './rest';
 
@@ -46,6 +47,7 @@ const WORDS: Record<string, string> = {
   '51010': "The OKX account's mode does not take this: change its mode on OKX",
   '51020': "Below OKX's smallest order",
   '51024': 'OKX has blocked this account from trading',
+  '51088': 'OKX keeps one TP / SL order for a whole position: change or cancel the one there first',
   '51112': 'Larger than the position there is to close',
   '51121': "Not a size OKX takes for this market",
   '51131': 'Not enough free in your OKX account',
@@ -297,18 +299,20 @@ export class OkxConn extends CexConn<OkxHub> {
 
   // ---- the account ----
 
-  protected async readAccount(quiet = true) {
-    await this.readFigures(quiet);
+  protected async readAccount(quiet = true): Promise<boolean> {
+    return !(await this.readFigures(quiet));
   }
 
   private async readFigures(quiet = true): Promise<string | null> {
+    const asked = this.asking();
     const [b, p] = await Promise.all([this.rest('GET', 'account/balance', {}, quiet), this.rest('GET', 'account/positions', { instType: 'SWAP' }, quiet)]);
-    if (!p.error) this.hold(p.data.flatMap((x) => this.held(x)), true);
-    if (!b.error && b.data[0]) this.figures(b.data[0], true);
+    if (!p.error) this.hold(p.data.flatMap((x) => this.held(x)), { asked });
+    if (!b.error && b.data[0]) this.figures(b.data[0], { asked });
     return p.error ?? b.error;
   }
 
-  private figures(a: any, whole: boolean) {
+  private figures(a: any, whole?: { asked: number }) {
+    if (whole && this.newer('wallet', whole.asked)) return;
     const coins = (a.details ?? []) as any[];
     const usdt = coins.find((c) => c.ccy === 'USDT');
     if (whole || usdt || a.availEq) this.balance(num(a.totalEq), num(a.imr) || coins.reduce((s, c) => s + num(c.imr), 0), num(a.availEq) || num(usdt?.availEq) || num(usdt?.availBal));
@@ -334,7 +338,7 @@ export class OkxConn extends CexConn<OkxHub> {
   }
 
   protected async readAll(): Promise<boolean> {
-    const asked = this.pushes;
+    const asked = this.asking();
     const conf = await this.rest('GET', 'account/config');
     if (conf.error) this.complain(conf.error);
     else if (conf.data[0]) {
@@ -370,7 +374,8 @@ export class OkxConn extends CexConn<OkxHub> {
 
   private async readFills() {
     const r = await this.rest('GET', 'trade/fills', { limit: 100 });
-    if (!r.error) this.filled(r.data.map((f) => this.fill(f)).filter((f): f is ToldFill => f !== null).reverse());
+    if (r.error) return this.unread();
+    this.filled(r.data.map((f) => this.fill(f)).filter((f): f is ToldFill => f !== null).reverse());
   }
 
   private fill(f: any): ToldFill | null {
@@ -400,10 +405,10 @@ export class OkxConn extends CexConn<OkxHub> {
     const list = Array.isArray(m?.data) ? (m.data as any[]) : [];
     switch (m?.arg?.channel) {
       case 'account':
-        if (list[0]) this.figures(list[0], false);
+        if (list[0]) this.figures(list[0]);
         return;
       case 'positions':
-        return this.hold(list.flatMap((x) => this.held(x)), false);
+        return this.hold(list.flatMap((x) => this.held(x)));
       case 'orders':
         this.filled(list.flatMap((o) => (num(o.fillSz) > 0 ? (this.fill(o) ?? []) : [])));
         this.tell(list.flatMap((o) => this.told(o) ?? []));
@@ -456,16 +461,18 @@ export class OkxConn extends CexConn<OkxHub> {
       const there = trigger > 0 || o.ordType === 'move_order_stop';
       if (!there && !was) return [];
       const at = there ? trigger : (was?.trigger ?? 0);
-      const rises = pair ? tp !== buy : at > num(o.last);
-      // A trigger order fires as the price crosses it, from wherever it was: OKX says where, when it still knows.
-      const profit = pair ? tp : num(o.last) > 0 && rises !== buy;
+      // A trigger order fires as the price crosses it, from wherever it was: so while it waits, from where the price is
+      // now. OKX says where it was as the order was placed, which may be on the other side of one moved since.
+      const now = (open && (this.hub.marks[m.coin] || midOf(this.hub.books[m.coin]))) || num(o.last);
+      const rises = pair ? tp !== buy : !open && was ? was.triggerCondition.startsWith('≥') : at > now;
+      const profit = pair ? tp : now > 0 && rises !== buy;
       const fired = o.state === 'effective' && (!pair || !o.actualSide || o.actualSide === part);
       const kind = o.ordType === 'move_order_stop' ? 'Trailing Stop' : `${profit ? 'Take Profit' : 'Stop'} ${price > 0 ? 'Limit' : 'Market'}`;
       return [
         {
           id,
           open: open && there,
-          order: { coin: m.coin, cloid: o.algoClOrdId || null, buy, price: Math.max(0, price), size, origSize: size, kind, trigger: at, triggerCondition: pair || num(o.last) > 0 ? `${rises ? '≥' : '≤'} ${at}` : '', reduceOnly: reduces, positionTpsl: whole, tif: null, time: num(o.cTime), status: fired ? 'triggered' : 'canceled', statusTime: num(o.uTime) || Date.now() },
+          order: { coin: m.coin, cloid: o.algoClOrdId || null, buy, price: Math.max(0, price), size, origSize: size, kind, trigger: at, triggerCondition: pair || now > 0 ? `${rises ? '≥' : '≤'} ${at}` : '', reduceOnly: reduces, positionTpsl: whole, tif: null, time: num(o.cTime), status: fired ? 'triggered' : 'canceled', statusTime: num(o.uTime) || Date.now() },
           ...(/failed$/.test(o.state) ? { why: `it did not go through when its trigger was reached: ${refusal(o.failCode, '')}` } : {}),
         },
       ];
@@ -516,10 +523,13 @@ export class OkxConn extends CexConn<OkxHub> {
     return r.error;
   }
 
+  /** It goes with its position: one left behind would close what is opened after it. Portfolio margin takes no such word. */
+  private tied = (): Params => (this.level === '4' ? {} : { reduceOnly: true, cxlOnClosePos: true });
+
   protected sendStop(a: StopAsk): Promise<string | null> {
     const side = this.side(a.m, a.buy, a.reduceOnly);
     // One that only reduces is a TP / SL to OKX; one that may open is a trigger order.
-    if (a.reduceOnly) return this.algo(a.m, { ...side, ordType: 'conditional', sz: qty(a.m, a.size), ...this.leg(a.m, a.tp ? 'tp' : 'sl', a.trigger, a.limit ? a.price : 0, 'last') });
+    if (a.reduceOnly) return this.algo(a.m, { ...side, ...this.tied(), ordType: 'conditional', sz: qty(a.m, a.size), ...this.leg(a.m, a.tp ? 'tp' : 'sl', a.trigger, a.limit ? a.price : 0, 'last') });
     return this.algo(a.m, { ...side, ordType: 'trigger', sz: qty(a.m, a.size), triggerPx: px(a.m, a.trigger), triggerPxType: 'last', orderPx: a.limit ? px(a.m, a.price) : '-1' });
   }
 
@@ -583,8 +593,17 @@ export class OkxConn extends CexConn<OkxHub> {
     const on = (t: number | null, s: number | null) => this.algo(m, { ...this.side(m, buy, true), ordType: t !== null && s !== null ? 'oco' : 'conditional', ...all, ...(t !== null ? this.leg(m, 'tp', t) : {}), ...(s !== null ? this.leg(m, 'sl', s) : {}) });
     const old = [there.tp, there.sl].filter((l): l is Leg => !!l);
     if (!old.length) return on(tp, sl);
+    const [wasTp, wasSl] = [there.tp?.order.trigger ?? null, there.sl?.order.trigger ?? null];
+    const own = (l: Leg | undefined) => !!l && (l.order.positionTpsl || this.level === '4');
+    // An entry's own, as large as the position is now but no larger once it grows: the whole position's goes on beside
+    // it, and it goes. Where OKX takes no two, it is changed where it is, as below.
+    if (!old.some(own)) {
+      const no = await on(tp ?? wasTp, sl ?? wasSl);
+      if (!no || unanswered(no)) return no ?? this.standIn(m, old);
+    }
     // One order for a whole position: a leg that is there moves where it is.
-    if ((tp === null || there.tp) && (sl === null || there.sl)) {
+    const stays = (l: Leg | undefined) => own(l) || (!!l && !old.some(own));
+    if ((tp === null || stays(there.tp)) && (sl === null || stays(there.sl))) {
       const set = new Map<string, Params>();
       for (const [isTp, at, l] of [[true, tp, there.tp], [false, sl, there.sl]] as const) {
         if (at === null || !l) continue;
@@ -595,13 +614,12 @@ export class OkxConn extends CexConn<OkxHub> {
       return no.find((x) => x !== null) ?? null;
     }
     // A leg to add: the one order makes way for another with both.
-    const [wasTp, wasSl] = [there.tp?.order.trigger ?? null, there.sl?.order.trigger ?? null];
     const off = async () => (await this.drop(old.map((l) => ({ m, id: l.id, cid: null, order: l.order })))).find((x) => x !== null) ?? null;
     return this.swap(off, () => on(tp ?? wasTp, sl ?? wasSl), () => on(wasTp, wasSl));
   }
 
   protected addExit(m: Market, p: Held, tp: boolean, at: number, size: number): Promise<string | null> {
-    return this.algo(m, { ...this.side(m, p.size < 0, true), ordType: 'conditional', sz: qty(m, size), ...this.leg(m, tp ? 'tp' : 'sl', at) });
+    return this.algo(m, { ...this.side(m, p.size < 0, true), ...this.tied(), ordType: 'conditional', sz: qty(m, size), ...this.leg(m, tp ? 'tp' : 'sl', at) });
   }
 
   protected async setLeverage(m: Market, leverage: number, cross: boolean): Promise<string | null> {
@@ -623,6 +641,13 @@ export class OkxConn extends CexConn<OkxHub> {
   }
 
   // ---- what is over ----
+
+  protected async lookUp(m: Market, cid: string): Promise<Seen | null | string> {
+    const r = await this.rest('GET', 'trade/order', { instId: m.symbol, clOrdId: cid });
+    if (r.error) return r.error;
+    const t = r.data[0] ? this.told(r.data[0]) : null;
+    return t && { ...t, avg: num(r.data[0].avgPx) };
+  }
 
   protected async past(): Promise<PastOrder[]> {
     const lists = await Promise.all(['SWAP', 'SPOT'].map((instType) => this.rest('GET', 'trade/orders-history', { instType, limit: 100 })));

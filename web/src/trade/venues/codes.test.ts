@@ -67,7 +67,7 @@ test('Bybit: a header on what goes over REST', { bybit: 'CODE12' }, async () => 
   const r = rig('bybit');
   const heads: unknown[] = [];
   const { signed } = r.hub.reach;
-  r.hub.reach.signed = (env: unknown, host: string, q: any) => (q.method === 'POST' && heads.push(q.headers.Referer), signed(env, host, q));
+  r.hub.reach.signed = (env: unknown, host: string, q: any) => (q.method === 'POST' && heads.push(q.headers['X-Referer']), signed(env, host, q));
   r.position(0.02);
   await r.c.exits('BTC', 46_500, null);
   assertEquals(heads, ['CODE12']);

@@ -62,9 +62,16 @@ export interface Conn {
   /** An algo's own orders, by tradoor's id for each: placed (several at once), changed, cancelled, and how each stands. */
   childPlace(children: Child[], what: string | null): Promise<string | null>;
   childMove(child: Child, what: string | null): Promise<string | null>;
+  /** A move here could add to an order what filled on the way: an algo takes it off and places another instead. */
+  readonly childAnew?: boolean;
   childCancel(children: Child[], what: string | null): Promise<string | null>;
   /** `known`: the exchange has shown it at all — open, done, or a fill. An order just placed may not be shown yet. */
-  childState(child: Child): { open: boolean; remaining: number; filled: number; avg: number; known: boolean };
+  childState(child: Child): ChildNow;
+  /**
+   * The exchange asked what became of an algo's order, for `childState` to know: `absent`, it has none by that name;
+   * `refused`, it would not say; `unanswered`, no word came.
+   */
+  childLook?(child: Child): Promise<'open' | 'over' | 'absent' | 'refused' | 'unanswered'>;
   /** A new id for a child order of that coin. */
   childId(coin: string): string;
 }
@@ -116,6 +123,16 @@ export interface Child {
   reduceOnly: boolean;
 }
 
+/** What is known of an algo's order. `sure`: not only what has been heard of it so far, but how it ended, or that it is open. */
+export interface ChildNow {
+  open: boolean;
+  remaining: number;
+  filled: number;
+  avg: number;
+  known: boolean;
+  sure?: boolean;
+}
+
 export const emptyState = (): AccountState => ({ value: 0, marginUsed: 0, notional: 0, withdrawable: 0, positions: [], orders: [], fills: [], assetData: {}, at: 0 });
 
 /**
@@ -164,14 +181,14 @@ export const SPOT_UNREAD = 'Its spot orders are not read yet, none of them was c
  * An algo's order as its fills and, once it is over, the order itself say: an exchange may tell of its end before
  * its last fills, and read by those alone it had filled nothing, so a chase would buy the same again.
  */
-export function childOf(id: string, orders: OpenOrder[], fills: Fill[], closed: PastOrder[]): { open: boolean; remaining: number; filled: number; avg: number; known: boolean } {
+export function childOf(id: string, orders: OpenOrder[], fills: Fill[], closed: PastOrder[]): ChildNow {
   const open = orders.find((o) => o.cloid === id);
   const mine = fills.filter((f) => f.cloid === id);
   const told = mine.reduce((s, f) => s + f.size, 0);
   const avg = told > 0 ? mine.reduce((s, f) => s + f.size * f.price, 0) / told : 0;
-  if (open) return { open: true, remaining: open.size, filled: Math.max(told, open.origSize - open.size), avg, known: true };
+  if (open) return { open: true, remaining: open.size, filled: Math.max(told, open.origSize - open.size), avg, known: true, sure: true };
   const over = closed.find((o) => o.cloid === id);
-  return { open: false, remaining: 0, filled: over ? Math.max(told, over.origSize - over.size) : told, avg, known: told > 0 || !!over };
+  return { open: false, remaining: 0, filled: over ? Math.max(told, over.origSize - over.size) : told, avg, known: told > 0 || !!over, sure: !!over };
 }
 
 /** The worst price a market order may fill at: the slippage guard past the best, 5% at most. */

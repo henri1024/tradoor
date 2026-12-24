@@ -9,7 +9,7 @@
  */
 import type { Network, Tif } from '../protocol';
 import { ownFault, unanswered, type Env } from './common';
-import type { Creds } from './cex';
+import { restOf, type Creds, type Ref } from './cex';
 import { askedLess, Pace } from './pace';
 import type { Reach } from './reach';
 import { hmac256hex } from './rest';
@@ -33,6 +33,7 @@ const OPS = {
   move: ['POST', '/openApi/swap/v1/trade/cancelReplace', 4],
   test: ['POST', '/openApi/swap/v2/trade/order/test', 4],
   open: ['GET', '/openApi/swap/v2/trade/openOrders', 4],
+  one: ['GET', '/openApi/swap/v2/trade/order', 8],
   past: ['GET', '/openApi/swap/v2/trade/allOrders', 4],
   fills: ['GET', '/openApi/swap/v2/trade/fillHistory', 4],
   balance: ['GET', '/openApi/swap/v3/user/balance', 4],
@@ -51,6 +52,7 @@ const OPS = {
   spotCancel: ['POST', '/openApi/spot/v1/trade/cancel', 4],
   spotMove: ['POST', '/openApi/spot/v1/trade/order/cancelReplace', 1],
   spotOpen: ['GET', '/openApi/spot/v1/trade/openOrders', 8],
+  spotOne: ['GET', '/openApi/spot/v1/trade/query', 8],
   spotPast: ['GET', '/openApi/spot/v1/trade/historyOrders', 8],
   spotFills: ['GET', '/openApi/spot/v1/trade/myTrades', 4],
   spotBalance: ['GET', '/openApi/spot/v1/account/balance', 4],
@@ -230,8 +232,8 @@ export interface Moved {
   why: string | null;
   /** The new order's id. */
   id: string;
-  /** What the old one had filled when it went. */
-  filled: number;
+  /** What the old one had filled. */
+  had: number;
 }
 
 /** A move's answer, in either of the two shapes BingX's own pages show it in. */
@@ -250,7 +252,18 @@ export function movedOf(r: Answer): Moved {
   };
   // Neither half said: an answer that says nothing of the order leaves it open where it is.
   const why = on ? null : off ? (words(ons, d.replaceMsg || next?.msg) ?? r.error) : offs === undefined ? (r.error ?? FAULT) : (words(offs, d.cancelMsg || old?.msg) ?? r.error);
-  return { off, on, why: on ? null : (why ?? 'BingX did not say why'), id, filled: Number(old?.executedQty) || 0 };
+  return { off, on, why: on ? null : (why ?? 'BingX did not say why'), id, had: 0 };
+}
+
+/** An order moved in two steps: off, and on again for what its cancel says was left. */
+export async function offOn(r: Ref, price: number, off: () => Promise<Answer>, on: (rest: number) => Promise<Answer>): Promise<Moved> {
+  const c = await off();
+  const had = Number((c.result?.order ?? c.result)?.executedQty) || 0;
+  if (c.error) return { off: false, on: false, why: c.error, id: '', had };
+  const rest = restOf(r.m, r.order!, had, price);
+  if (!rest) return { off: true, on: false, why: 'What is left of it is too small for BingX to place again', id: '', had };
+  const n = await on(rest);
+  return { off: true, on: !n.error, why: n.error, id: n.error ? '' : idIn(n.result?.order ?? n.result), had };
 }
 
 /** What to tell of a move that did not go through. */

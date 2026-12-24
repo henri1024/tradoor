@@ -126,6 +126,68 @@ Deno.test('an exchange slow to show an order: the chase places it once, not agai
   assertEquals(f.open.size, 0, 'and stopped, its order is cancelled though it was not shown yet');
 });
 
+Deno.test('an order that filled while the line was down is asked about, and not placed again', async () => {
+  const f = new Fake();
+  const c = f.conn as any;
+  const state = c.childState;
+  let down = false;
+  const looked: string[] = [];
+  // Read again, the account shows no such order open and no fill of it yet: only asked for by its name is it known.
+  c.childState = (ch: Child) => (down && !looked.length ? { open: false, remaining: 0, filled: 0, avg: 0, known: false, sure: false } : { ...state(ch), sure: true });
+  c.childLook = async (ch: Child) => (looked.push(ch.id), 'over');
+  const { runner, last } = run(f, { ...base, kind: 'chase', buy: true, size: 1, aggressive: false, offset: 0, stalk: null, chaseTo: 0, minutes: 0, onEnd: 'cancel' });
+  await wait(300);
+  down = true;
+  f.move(99, 99.5);
+  await wait(600);
+  assertEquals(f.log.filter((l) => l.startsWith('place')).length, 1, 'nothing is sent while it is not known');
+  await wait(700);
+  assertEquals([looked.length, last()?.status, last()?.filled], [1, 'done', 1]);
+  assertEquals(f.log.filter((l) => l.startsWith('place')).length, 1, f.log.join('\n'));
+  await runner.stopAccount(null);
+});
+
+Deno.test('an answer that there is no such order, from before it was shown resting, is not believed once it is gone', async () => {
+  const f = new Fake();
+  const c = f.conn as any;
+  const state = c.childState;
+  let shown = false;
+  let asked = 0;
+  c.childState = (ch: Child) => (shown ? { ...state(ch), sure: true } : { open: false, remaining: 0, filled: 0, avg: 0, known: false, sure: false });
+  c.childLook = async () => {
+    if (++asked > 1) return (shown = true), 'over';
+    // It comes to rest, and is listed, while the answer is on its way.
+    shown = true;
+    await wait(500);
+    return 'absent';
+  };
+  const { runner, last } = run(f, { ...base, kind: 'chase', buy: true, size: 1, aggressive: false, offset: 0, stalk: null, chaseTo: 0, minutes: 0, onEnd: 'cancel' });
+  await wait(1_700);
+  assertEquals([asked, f.open.size], [1, 1]);
+  shown = false;
+  f.move(99, 99.5);
+  await wait(1_500);
+  assertEquals(f.log.filter((l) => l.startsWith('place')).length, 1, f.log.join('\n'));
+  assertEquals([asked, last()?.status, last()?.filled], [2, 'done', 1]);
+  await runner.stopAccount(null);
+});
+
+Deno.test('an algorithm stopped as its order goes out leaves none behind', async () => {
+  for (const kind of ['chase', 'twap'] as const) {
+    const f = new Fake();
+    const c = f.conn as any;
+    const place = c.childPlace;
+    // Taken, and answered only a moment after the stop.
+    c.childPlace = async (cs: Child[]) => (await place(cs), await wait(400), null);
+    const { runner } = run(f, kind === 'chase' ? { ...base, kind, buy: true, size: 1, aggressive: false, offset: 0, stalk: null, chaseTo: 0, minutes: 0, onEnd: 'cancel' } : { ...base, kind, buy: true, size: 1, minutes: 1, lots: 2, jitter: 0, irregular: 0, bounds: null, slice: 'chase', timeout: 0.5, onTimeout: 'market' });
+    await wait(250);
+    assertEquals(f.open.size, 1);
+    await runner.stopAccount(null);
+    await wait(900);
+    assertEquals(f.open.size, 0, `${kind}: ${f.log.join('; ')}`);
+  }
+});
+
 Deno.test('aggressive sits one tick inside the spread; a stalk that trails never backs away', async () => {
   const f = new Fake();
   const a = run(f, { ...base, kind: 'chase', buy: true, size: 1, aggressive: true, offset: 0, stalk: null, chaseTo: 0, minutes: 0, onEnd: 'cancel' });

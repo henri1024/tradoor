@@ -8,9 +8,9 @@
  * stays the same order.
  */
 import type { BingxHub } from './bingx';
-import { cidIn, GONE, idIn, isOpen, KEY_REFUSED, movedOf, SPOT_PING, statusOf, TIF_IN, unmoved, Word, type Api } from './bingx-api';
-import { clientId, pooled, px, qty, type Ask, type Ref, type Told, type ToldFill } from './cex';
-import { num, throttle } from './common';
+import { cidIn, GONE, idIn, isOpen, KEY_REFUSED, movedOf, offOn, SPOT_PING, statusOf, TIF_IN, unmoved, Word, type Api } from './bingx-api';
+import { clientId, pooled, px, qty, type Ask, type Market, type Ref, type Seen, type Told, type ToldFill } from './cex';
+import { num, throttle, unanswered } from './common';
 import { Line } from './reach';
 
 /** What the wallet needs of its account's connection, and tells it. */
@@ -21,12 +21,15 @@ export interface SpotAccount {
   tell(list: Told[], asked?: number): void;
   pushes(): number;
   forget(id: string): void;
-  own(list: { asset: string; amount: number; available: number; value: number }[]): void;
+  renamed(cid: string, to: string, id: string | null, filled: number | null): void;
+  own(list: { asset: string; amount: number; available: number; value: number }[], asked: number): void;
   filled(list: ToldFill[]): void;
   usdOf(asset: string, coin: string, at: number): number;
   atMarket: Set<string>;
   /** Its open orders were read, or it has none tradoor may see. */
   known(): void;
+  /** Something of it could not be read: the account is read again in a while. */
+  unread(): void;
   /** Its streams opened again, with a key that is good. */
   reopen(): void;
   complain(why: string): void;
@@ -51,7 +54,9 @@ export class BingxSpot {
   private line: Line;
   /** The coins ordered or filled since the page opened: BingX lists fills a pair at a time. */
   private touched = new Set<string>();
-  private fillsRead = false;
+  /** Those of them with orders: what filled while the line was down is among them. */
+  private ordered = new Set<string>();
+  private fillsRead: 'no' | 'before' | 'yes' = 'no';
   /** What tradoor asked of an order, by its client id: BingX tells neither back. */
   private sent = new Map<string, { tif: Ask['tif']; at: number }>();
   /** An order moved gets a new client id: tradoor's own for it, by that id; and the latest id, by tradoor's own. */
@@ -64,7 +69,7 @@ export class BingxSpot {
   private asked = new Set<string>();
   private resting = 'PENDING';
   private word = new Word(() => this.line.live, () => (this.account.reopen(), this.read()));
-  private balancesSoon = throttle(250, () => void this.readBalances().catch(() => {}));
+  private balancesSoon = throttle(250, () => void this.readBalances().then((list) => list ?? this.account.unread(), () => this.account.unread()));
 
   constructor(
     private hub: BingxHub,
@@ -82,6 +87,7 @@ export class BingxSpot {
       hear: (m) => this.hear(m.data ?? m),
       up: () => {
         for (const dataType of ['spot.executionReport', 'ACCOUNT_UPDATE']) this.line.tell({ id: dataType, reqType: 'sub', dataType });
+        if (this.fillsRead === 'yes') this.fillsRead = 'before';
         this.read();
       },
       down: (why, first) => {
@@ -93,47 +99,82 @@ export class BingxSpot {
   private get none(): boolean {
     return !this.hub.hosts.spotStreams;
   }
-  start = () => this.none || this.line.start();
-  stop = () => (this.word.stop(), this.line.stop());
+  private poller = 0;
+  /** The key is not for spot: asked about once a minute. */
+  private refused = false;
+  start() {
+    if (this.none) return;
+    this.line.start();
+    let n = 0;
+    // With its line down nothing else tells what happens here: the futures' own may well be up.
+    this.poller = setInterval(() => ++n % (this.refused ? 12 : 2) === 0 && !this.line.live && this.read(), 5_000) as unknown as number;
+  }
+  stop() {
+    clearInterval(this.poller);
+    this.word.stop();
+    this.line.stop();
+  }
   restart = () => this.line.restart();
   /** Read whole, over REST. */
   read(): void {
-    if (!this.none) void this.readAll().catch(() => {});
+    if (!this.none) void this.readAll();
+  }
+  /** Read whole, for one who waits for it: `false`, it could not be. */
+  whole = async (): Promise<boolean> => this.none || !this.hub.spotBySymbol.size || this.readAll();
+
+  private reading: Promise<boolean> | null = null;
+  private again = false;
+  /** One read at a time: asked for during one, it is read once more, and both askers wait for that. */
+  private readAll(): Promise<boolean> {
+    // The orders' names come with the list of pairs: read again once it is there.
+    if (!this.hub.spotBySymbol.size) return Promise.resolve(false);
+    if (this.reading) return (this.again = true), this.reading;
+    return (this.reading = this.readOver().finally(() => (this.reading = null)));
+  }
+  private async readOver(): Promise<boolean> {
+    let known = false;
+    do {
+      this.again = false;
+      known = await this.readOnce().catch(() => false);
+    } while (this.again);
+    if (!known) this.account.unread();
+    return known;
   }
 
-  private reading = false;
-  private async readAll() {
-    // The orders' names come with the list of pairs: read again once it is there.
-    if (this.reading || !this.hub.spotBySymbol.size) return;
-    this.reading = true;
-    try {
-      const asked = this.account.pushes();
-      const [o, assets] = await Promise.all([this.api.ask('spotOpen'), this.readBalances()]);
-      if (!o.error) {
-        const rows = ((o.result?.orders ?? []) as any[]).map((x) => this.rowOf(x)).filter((x) => !this.replaced.has(x.id));
-        this.account.tell(rows.flatMap((x) => this.told(x) ?? []), asked);
-        this.account.known();
-      } else if (KEY_REFUSED.test(o.error)) this.account.known();
-      if (!this.fillsRead && assets) await this.readFills(assets);
-    } finally {
-      this.reading = false;
+  private async readOnce(): Promise<boolean> {
+    const asked = this.account.pushes();
+    const [o, assets] = await Promise.all([this.api.ask('spotOpen'), this.readBalances()]);
+    // A key that is not for spot: there is nothing of it to read.
+    this.refused = !!o.error && KEY_REFUSED.test(o.error);
+    if (this.refused) return this.account.known(), true;
+    // What filled is told before the orders that are gone for it; with the line down nothing else tells it.
+    const read = (this.fillsRead === 'yes' && this.line.live) || (!!assets && (await this.readFills(assets)));
+    if (!o.error) {
+      const rows = ((o.result?.orders ?? []) as any[]).map((x) => this.rowOf(x)).filter((x) => !this.replaced.has(x.id));
+      this.account.tell(rows.flatMap((x) => (this.ordered.add(x.symbol), this.told(x) ?? [])), asked);
+      this.account.known();
     }
+    return !o.error && !!assets && read;
   }
 
   /** What the wallet holds: the stream says that it changed, the list by how much. */
   private async readBalances(): Promise<string[] | null> {
+    const asked = this.account.pushes();
     const [b, prices] = await Promise.all([this.api.ask('spotBalance'), this.hub.spotPrices()]);
     if (b.error) return null;
     const list = ((b.result?.balances ?? []) as any[]).map((x) => ({ asset: String(x.asset), free: num(x.free), amount: num(x.free) + num(x.locked) })).filter((x) => x.amount > 0);
-    this.account.own(list.map((x) => ({ asset: x.asset, amount: x.amount, available: x.free, value: x.amount * (x.asset === 'USDT' ? 1 : (prices.get(x.asset) ?? 0)) })));
+    this.account.own(list.map((x) => ({ asset: x.asset, amount: x.amount, available: x.free, value: x.amount * (x.asset === 'USDT' ? 1 : (prices.get(x.asset) ?? 0)) })), asked);
     return list.map((x) => x.asset);
   }
 
-  private async readFills(assets: string[]) {
-    this.fillsRead = true;
-    for (const x of assets) if (this.touched.size < 10 && this.hub.spotBySymbol.has(`${x}-USDT`)) this.touched.add(`${x}-USDT`);
-    const lists = await pooled([...this.touched], 3, (symbol) => this.api.ask('spotFills', { symbol, limit: 50 }));
+  /** The latest fills of the coins owned or on order; after that, of those on order. */
+  private async readFills(assets: string[]): Promise<boolean> {
+    if (this.fillsRead === 'no') for (const x of assets) if (this.touched.size < 10 && this.hub.spotBySymbol.has(`${x}-USDT`)) this.touched.add(`${x}-USDT`);
+    const lists = await pooled([...(this.fillsRead === 'no' ? this.touched : this.ordered)].slice(-20), 3, (symbol) => this.api.ask('spotFills', { symbol, limit: 50 }));
     this.account.filled(lists.flatMap((r) => (r.error ? [] : ((r.result?.fills ?? []) as any[]).flatMap((f) => this.fill(f.symbol, f.id, f.orderId, !!f.isBuyer, f.price, f.qty, f.commission, f.commissionAsset, f.time, !!f.isMaker) ?? []))).sort((x, y) => x.time - y.time));
+    const all = lists.every((r) => !r.error);
+    if (all) this.fillsRead = 'yes';
+    return all;
   }
 
   private fill(symbol: string, id: unknown, order: unknown, buy: boolean, price: unknown, size: unknown, fee: unknown, asset: string, time: unknown, maker: boolean, cid?: string): ToldFill | null {
@@ -155,7 +196,7 @@ export class BingxSpot {
   private heardOrder(e: any) {
     const wire = String(e.C || e.c || '');
     const cid = this.ours.get(wire) ?? wire;
-    this.touched.add(e.s);
+    this.touched.add(e.s), this.ordered.add(e.s);
     if (e.x === 'TRADE' && num(e.l) > 0) {
       const f = this.fill(e.s, e.t, e.i, e.S === 'BUY', e.L, e.l, e.n, e.N ?? 'USDT', e.T, !!e.m, cid);
       if (f) this.account.filled([f]);
@@ -202,7 +243,7 @@ export class BingxSpot {
   }
 
   async place(a: Ask): Promise<string | null> {
-    this.touched.add(a.m.symbol);
+    this.touched.add(a.m.symbol), this.ordered.add(a.m.symbol);
     const since = Date.now();
     const { error } = await this.api.ask('spotOrder', this.wording(a.m, a.buy, a.size, a.price, a.tif, a.id));
     if (!this.line.live) this.read();
@@ -242,8 +283,11 @@ export class BingxSpot {
     // Filled in part on the way, it is left alone: the size asked for would be more than the rest.
     const only = async (cancelRestrictions: string) => movedOf(await this.api.ask('spotMove', { ...params, cancelRestrictions }));
     const partly = !!r.order && r.order.size < r.order.origSize;
-    let done = await only(partly ? 'PARTIALLY_FILLED' : this.resting);
-    if (!partly && !done.off && done.why !== GONE && !/check the order|fewer requests|answered|reached/.test(done.why!) && !KEY_REFUSED.test(done.why!)) {
+    // One filling already may fill more on the way: off first, and what its cancel says is left goes on.
+    let done = await (partly
+      ? offOn(r, price, () => this.api.ask('spotCancel', { symbol: r.m.symbol, ...(from ? { orderId: from } : { clientOrderId: wire! }) }), (rest) => this.api.ask('spotOrder', this.wording(r.m, buy, rest, price, tif, id)))
+      : only(this.resting));
+    if (!partly && !done.off && done.why !== GONE && !/check the order|fewer requests|was not sent|answered|reached/.test(done.why!) && !KEY_REFUSED.test(done.why!)) {
       const other = this.resting === 'PENDING' ? 'NEW' : 'PENDING';
       const again = await only(other);
       if (again.off) this.resting = other;
@@ -254,17 +298,23 @@ export class BingxSpot {
     if (!this.line.live) this.read();
     if (!done.on) {
       this.instead.delete(id);
+      if (cid && unanswered(done.why!)) this.account.renamed(cid, id, r.id, null);
       if (ended) this.account.tell([ended]);
       return unmoved(done);
     }
     if (cid) this.latest.set(cid, id);
     if (r.id) this.replaced.add(r.id), this.account.forget(r.id);
+    if (cid) this.account.renamed(cid, id, r.id, done.had);
     this.word.due(since, [null]);
-    // More of it had filled than was known when it was asked: the new one gives that back.
-    const over = partly ? num((done.filled - (r.order!.origSize - r.order!.size)).toFixed(r.m.szDecimals)) : 0;
-    if (over < r.m.step / 2) return null;
-    const next: Ref = { m: r.m, id: done.id ? `s${done.id}` : null, cid, order: { ...r.order!, size: num((left - over).toFixed(r.m.szDecimals)), origSize: left - over } };
-    return next.order!.size >= r.m.minQty && next.order!.size * price >= r.m.minUsd ? this.amend(next, price, next.order!.size, buy) : this.cancel(next);
+    return null;
+  }
+
+  async lookUp(m: Market, cid: string): Promise<Seen | null | string> {
+    const { error, result } = await this.api.ask('spotOne', { symbol: m.symbol, clientOrderId: cid });
+    if (error) return error;
+    const o = result?.order ?? result;
+    const t = idIn(o) ? this.told(this.rowOf(o)) : null;
+    return t && { ...t, avg: num(o.executedQty) > 0 ? num(o.cummulativeQuoteQty) / num(o.executedQty) : 0 };
   }
 
   async past(): Promise<Told[]> {

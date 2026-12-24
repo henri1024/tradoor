@@ -24,6 +24,7 @@ const DIRECT_MS = 4_000;
 const DIRECT_WS_MS = 8_000;
 /** The relay's handshake crosses Cloudflare and the server: more time on a slow line. */
 const RELAY_MS = 20_000;
+const RELAY_REST_MS = 15_000;
 /** How long an order waits for its answer, and for its socket before it goes over REST. */
 const ANSWER_MS = 10_000;
 export const SOCKET_WAIT_MS = 100;
@@ -104,7 +105,10 @@ export class Reach {
         clearTimeout(timer);
       }
     }
-    return fetch(`/api/relay/rest?url=${encodeURIComponent(url)}`);
+    // tradoor's own server gives the exchange ten seconds: one that says nothing for longer never will.
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), RELAY_REST_MS);
+    return fetch(`/api/relay/rest?url=${encodeURIComponent(url)}`, { signal: abort.signal }).finally(() => clearTimeout(timer));
   }
 
   /** One signed request to the private REST API: its answer, or why none came. Never sent twice. */

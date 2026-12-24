@@ -145,11 +145,39 @@ test('an order moved keeps the TP / SL it carries', async () => {
 
 test('a size it took for what is left of an order is put right, and asked that way from then on', async () => {
   const r = rig('bitunix');
-  answers(r, /get_order_detail/, [{ orderId: '1', qty: '0.0140', tradeQty: '0.0040' }]);
+  const now = { orderId: '1', status: 'PART_FILLED', tradeQty: '0.0040' };
+  answers(r, /get_order_detail/, [{ ...now, qty: '0.0140', price: '44100' }, { ...now, qty: '0.0100', price: '44100' }, { ...now, qty: '0.0100', price: '44200' }]);
   r.order({ ...rest, filled: 0.004 });
   assertEquals(await r.c.move(r.state().orders[0]!, 44_100), null);
+  await settle(700);
   assertEquals(await r.c.move(r.state().orders[0]!, 44_200), null);
+  await settle(200);
   assertEquals(words(r).map(([, o]) => [o.price, o.qty]), [['44100.0', '0.0100'], ['44100.0', '0.0060'], ['44200.0', '0.0060']]);
+  assert(r.c.childAnew, 'an algo takes its order off and places another');
+});
+
+test('a size it took for the whole of an order filled in part is known from then on, and not looked at again', async () => {
+  const r = rig('bitunix');
+  answers(r, /get_order_detail/, [{ orderId: '1', status: 'PART_FILLED', tradeQty: '0.0040', qty: '0.0100', price: '44100' }]);
+  r.order({ ...rest, filled: 0.004 });
+  assertEquals(await r.c.move(r.state().orders[0]!, 44_100), null);
+  await settle(200);
+  assertEquals(await r.c.move(r.state().orders[0]!, 44_200), null);
+  assertEquals(words(r).map(([, o]) => [o.price, o.qty]), [['44100.0', '0.0100'], ['44200.0', '0.0100']]);
+  assertEquals(r.c.childAnew, false);
+});
+
+test('a whole TP or SL refused is set again on the whole one there, never on a part as large as the position', async () => {
+  const r = rig('bitunix');
+  const row = (id: string, legs: Record<string, string>) => ({ id, positionId: 'p7', symbol: 'BTCUSDT', side: 'BUY', ctime: '1700000000000', ...legs });
+  const rows = [row('5', { slPrice: '46219.9', slStopType: 'MARK_PRICE', slOrderType: 'MARKET', slQty: '0.02' }), row('6', { tpPrice: '45228.5', tpStopType: 'MARK_PRICE', tpOrderType: 'MARKET' })];
+  answers(r, /tpsl.get_pending_orders/, [rows, rows]);
+  r.c.hear({ ch: 'position', data: { positionId: 'p7', symbol: 'BTCUSDT', side: 'SHORT', positionMode: 'ONE_WAY', marginMode: 'CROSS', leverage: '10', margin: '90', unrealizedPNL: '0', funding: '0', event: 'OPEN', qty: '0.02' } });
+  await r.c.readOpen();
+  r.refuse(/tpsl.position.modify/, '30020');
+  await r.c.exits('BTC', null, 46_174.1);
+  const sent = r.asked().map((s) => s.rows[0]).filter((o) => o.slPrice === '46174.1');
+  assert(sent.length > 0 && sent.every((o) => o.tpPrice === '45228.5'), JSON.stringify(sent));
 });
 
 test('a fill is read from the list until it is there, and counted once', async () => {
@@ -235,4 +263,71 @@ test('funding is what each position came to', () => {
   const r = rig('bitunix');
   assertEquals(readFunding({ symbol: 'BTCUSDT', funding: '-0.2' }, 5, r.hub), { coin: 'BTC', time: 5, amount: -0.2, rate: NaN, size: 0 });
   assertEquals(readFunding({ symbol: 'BTCUSDT', funding: '0' }, 5, r.hub), null);
+});
+
+test('an order learnt to be over by asking about it is not brought back by a list that trails behind', () => {
+  const r = rig('bitunix');
+  r.order({ id: '71', cid: 'td71', buy: true, price: 44_000, size: 0.01, state: 'open' });
+  const row = { id: '72', open: true, order: { ...r.state().orders[0]!, cloid: 'td72', status: 'new', statusTime: 0 } };
+  r.c.tell([row], { of: () => true, asked: r.c.asking() });
+  assertEquals(r.state().orders.some((o) => o.cloid === 'td72'), true);
+  r.c.tell([{ ...row, open: false, order: { ...row.order, size: 0, status: 'filled' } }], { of: () => false, asked: r.c.asking() });
+  assertEquals(r.state().orders.some((o) => o.cloid === 'td72'), false);
+  r.c.tell([row], { of: () => true, asked: r.c.asking() });
+  assertEquals(r.state().orders.some((o) => o.cloid === 'td72'), false);
+});
+
+test('what an algo’s order filled is counted from a list, though it was shown resting a moment before', () => {
+  const r = rig('bitunix');
+  r.order({ id: '71', cid: 'td71', buy: true, price: 44_000, size: 0.01, state: 'open' });
+  const row = { id: '72', open: true, order: { ...r.state().orders[0]!, cloid: 'td72', status: 'new', statusTime: 0 } };
+  const child = { id: 'td72', coin: 'BTC', buy: true, size: 0.01, price: 44_000, tif: 'Alo', reduceOnly: false };
+  r.c.kids.add('td72');
+  r.c.tell([row], { of: () => true, asked: r.c.asking() });
+  assertEquals([r.c.childState(child).open, r.c.childState(child).filled], [true, 0]);
+  r.c.tell([{ ...row, open: false, order: { ...row.order, size: 0, status: 'filled' } }], { of: () => false, asked: r.c.asking() });
+  assertEquals([r.c.childState(child).open, r.c.childState(child).filled], [false, 0.01]);
+});
+
+test('an order that filled before any list showed it is not brought on by one from a moment before', () => {
+  const r = rig('bitunix');
+  r.order({ id: '71', cid: 'td71', buy: true, price: 44_000, size: 0.01, state: 'open' });
+  const row = { id: '90', open: true, order: { ...r.state().orders[0]!, cloid: null, price: 44_300, status: 'new', statusTime: 0 } };
+  // A stop limit that fired: the stream says the order it became, and that it filled, before a list has it.
+  const push = (d: object) => r.c.hear({ ch: 'order', ts: 1, data: { event: 'UPDATE', orderId: '90', clientId: '', symbol: 'BTCUSDT', side: 'BUY', type: 'LIMIT', effect: 'GTC', qty: '0.01', price: '44300', dealAmount: '0', averagePrice: '0', orderStatus: 'NEW', ...d } });
+  push({});
+  const asked = r.c.asking();
+  push({ event: 'CLOSE', dealAmount: '0.01', averagePrice: '44300', orderStatus: 'FILLED' });
+  r.c.tell([row], { of: () => false, asked });
+  assertEquals(r.state().orders.some((o) => o.price === 44_300), false);
+  r.c.tell([row], { of: () => false, asked: r.c.asking() });
+  assertEquals(r.state().orders.some((o) => o.price === 44_300), false);
+});
+
+test('two lists asked for together that say an order differently: a third settles it', async () => {
+  const r = rig('bitunix');
+  r.order({ id: '71', cid: 'td71', buy: true, price: 44_000, size: 0.01, state: 'open' });
+  await settle(2_100);
+  const at = (price: number) => ({ id: '71', open: true, order: { ...r.state().orders[0]!, price, status: 'new', statusTime: 0 } });
+  let again = 0;
+  const read = r.c.readOpen;
+  r.c.readOpen = (...a: any[]) => (again++, read.apply(r.c, a));
+  r.c.tell([at(44_100)], { of: () => true, asked: r.c.asking() });
+  r.c.tell([at(44_200)], { of: () => true, asked: r.c.asking() });
+  await settle(2_600);
+  assertEquals(again > 0, true);
+});
+
+test('with the line down, a list asked for just after one that showed a fill does not take the position back', async () => {
+  const r = rig('bitunix');
+  const row = (qty: string) => r.c.held({ positionId: 'p1', symbol: 'BTCUSDT', side: 'LONG', qty, leverage: '10', marginMode: 'CROSS', margin: '45', unrealizedPNL: '0', funding: '0', avgOpenPrice: '45000', liqPrice: '40000' });
+  r.c.hold(row('0.01'), { asked: r.c.asking() });
+  await settle(2_100);
+  r.c.hold(row('0.02'), { asked: r.c.asking() });
+  r.c.hold(row('0.01'), { asked: r.c.asking() });
+  assertEquals(r.state().positions[0]!.size, 0.02);
+  await settle(2_100);
+  // Still so once the lists have caught up: it was sold.
+  r.c.hold(row('0.01'), { asked: r.c.asking() });
+  assertEquals(r.state().positions[0]!.size, 0.01);
 });

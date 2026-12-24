@@ -284,7 +284,7 @@ test("an algo's order reads back from what Bitget pushes: open, then filled at i
   const { c } = conn();
   const kid = { id: 'td-kid', coin: 'BTC', buy: true, size: 0.01, price: 44_000, tif: 'Gtc' as const, reduceOnly: false };
   c.onMessage(push('order', [{ symbol: 'BTCUSDT', orderId: '1', clientOid: 'td-kid', side: 'buy', orderType: 'limit', price: '44000', qty: '0.01', cumExecQty: '0.004', orderStatus: 'partially_filled' }]));
-  assertEquals(c.childState(kid), { open: true, remaining: 0.006, filled: 0.004, avg: 0, known: true });
+  assertEquals(c.childState(kid), { open: true, remaining: 0.006, filled: 0.004, avg: 0, known: true, sure: true });
   c.onMessage(push('order', [{ symbol: 'BTCUSDT', orderId: '1', clientOid: 'td-kid', side: 'buy', orderType: 'limit', price: '44000', qty: '0.01', cumExecQty: '0.01', orderStatus: 'filled' }]));
   c.onMessage(push('fill', [
     { symbol: 'BTCUSDT', execId: '1', orderId: '1', clientOid: 'td-kid', side: 'buy', execPrice: '44000', execQty: '0.004', execTime: '1' },

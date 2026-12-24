@@ -82,15 +82,30 @@ export interface Carried {
   refused: string | null;
 }
 
+/** tradoor's server gives the exchange ten seconds; past these, no answer comes at all. */
+const CARRY_MS = 15_000;
+
 /** One request to an exchange's private REST API, through tradoor's server. `read`: how its answer is parsed. */
 export async function carry(env: Env, exchange: string, demo: boolean, req: { method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; path: string; query?: string; body?: string; headers?: Record<string, string> }, read: (text: string) => any = JSON.parse): Promise<Carried> {
+  const abort = new AbortController();
+  let late = false;
+  const timer = setTimeout(() => ((late = true), abort.abort()), CARRY_MS);
   let res: Response;
+  let text: string | null;
   try {
-    res = await fetch(`/api/trade/${exchange}`, { method: 'POST', headers: { ...env.auth(), 'content-type': 'application/json' }, body: JSON.stringify({ query: '', body: '', headers: {}, ...req, demo }) });
+    res = await fetch(`/api/trade/${exchange}`, { method: 'POST', headers: { ...env.auth(), 'content-type': 'application/json' }, body: JSON.stringify({ query: '', body: '', headers: {}, ...req, demo }), signal: abort.signal });
+    text = await res.text().catch((e) => (late ? Promise.reject(e) : null));
   } catch {
-    return { json: null, status: 0, refused: "tradoor's server could not be reached" };
+    return { json: null, status: 0, refused: late ? `tradoor's server did not answer in 15 s${req.method === 'GET' ? '' : ': check the order before sending it again'}` : "tradoor's server could not be reached" };
+  } finally {
+    clearTimeout(timer);
   }
-  const json = await res.text().then(read).catch(() => null);
+  let json: any = null;
+  try {
+    json = text === null ? null : read(text);
+  } catch {
+    // Not JSON: said below, by its status.
+  }
   // tradoor's own refusals are `{error}` alone; the exchanges' answers never are.
   if (json && typeof json.error === 'string' && Object.keys(json).length === 1) return { json: null, status: res.status, refused: json.error };
   if (json === null) return { json: null, status: res.status, refused: `${exchange} answered ${res.status}` };

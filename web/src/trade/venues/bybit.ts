@@ -7,7 +7,7 @@
  */
 import { PARTNER } from '../partner';
 import { isSpot, spotPair, type AccountRef, type FundingPay, type Network, type OpenOrder, type PastOrder, type Tif } from '../protocol';
-import { chunks, CexConn, CexHub, clientId, decimals, keepKey, pooled, px, qty, type Ask, type Creds, type Held, type Leg, type Market, type Ref, type StopAsk, type Told, type ToldFill } from './cex';
+import { chunks, CexConn, CexHub, clientId, decimals, keepKey, pooled, px, qty, type Ask, type Creds, type Held, type Leg, type Market, type Ref, type Seen, type StopAsk, type Told, type ToldFill } from './cex';
 import { num, ownFault, type Candle, type Env } from './common';
 import { Feed, Line, loggedIn, Reach } from './reach';
 import { hmac256hex, type Carried } from './rest';
@@ -259,7 +259,7 @@ export class BybitConn extends CexConn<BybitHub> {
     const query = method === 'GET' ? queryOf(params as Params) : '';
     const body = method === 'POST' ? JSON.stringify(params) : '';
     const headers = await signedHeaders(c, this.hub.reach.now(), query || body);
-    return this.answer(await this.hub.reach.signed(this.hub.env, this.hub.hosts.rest, { method, path, query, body, headers: PARTNER.bybit && method === 'POST' ? { ...headers, Referer: PARTNER.bybit } : headers }));
+    return this.answer(await this.hub.reach.signed(this.hub.env, this.hub.hosts.rest, { method, path, query, body, headers: PARTNER.bybit && method === 'POST' ? { ...headers, 'X-Referer': PARTNER.bybit } : headers }));
   }
 
   private answer(r: Carried): Answer {
@@ -327,23 +327,26 @@ export class BybitConn extends CexConn<BybitHub> {
     return { error: null, list };
   }
 
-  protected async readAccount(quiet = true) {
-    await this.readFigures(quiet);
+  protected async readAccount(quiet = true): Promise<boolean> {
+    const no = await this.readFigures(quiet);
     this.readPaid();
+    return !no;
   }
 
   private async readFigures(quiet = true): Promise<string | null> {
+    const asked = this.asking();
     const [w, p] = await Promise.all([this.rest('GET', '/v5/account/wallet-balance', { accountType: 'UNIFIED' }, quiet), this.rest('GET', '/v5/position/list', { category: 'linear', settleCoin: 'USDT', limit: 200 }, quiet)]);
     if (!p.error) {
       const list = p.result.list as any[];
       if (list.length) this.setHedge(list.some((x) => x.positionIdx > 0));
-      this.hold(list.flatMap((x) => this.held(x)), true);
+      this.hold(list.flatMap((x) => this.held(x)), { asked });
     }
-    if (!w.error && w.result.list?.[0]) this.wallet(w.result.list[0], true);
+    if (!w.error && w.result.list?.[0]) this.wallet(w.result.list[0], { asked });
     return p.error ?? w.error;
   }
 
-  private wallet(w: any, whole: boolean) {
+  private wallet(w: any, whole?: { asked: number }) {
+    if (whole && this.newer('wallet', whole.asked)) return;
     const coins = (w.coin ?? []) as any[];
     const sum = (k: string) => coins.reduce((s, c) => s + num(c[k]), 0);
     // With isolated margin Bybit leaves the account's own figure empty: what is free is the wallet's, coin by coin.
@@ -377,7 +380,7 @@ export class BybitConn extends CexConn<BybitHub> {
 
   protected async readAll(): Promise<boolean> {
     void this.readExpiry();
-    const asked = this.pushes;
+    const asked = this.asking();
     const info = await this.rest('GET', '/v5/account/info');
     if (info.error) this.complain(info.error);
     else this.isolated = info.result.marginMode === 'ISOLATED_MARGIN';
@@ -388,14 +391,14 @@ export class BybitConn extends CexConn<BybitHub> {
     if (!spots.error && this.hub.spotBySymbol.size) {
       this.tell(spots.list.flatMap((o) => this.told(o, true) ?? []), { of: (o) => isSpot(o.coin), asked });
       this.spotKnown = true;
-    }
+    } else if (spots.error) this.unread();
     void this.readFills().then(() => this.readPaid());
     return !why;
   }
 
   /** The latest fills. Only Bybit's log says what a close made, a trade at a time. */
   private async readFills() {
-    const get = (path: string, params: Params) => this.rest('GET', path, params).then((r) => (r.error ? [] : ((r.result?.list ?? []) as any[])));
+    const get = (path: string, params: Params) => this.rest('GET', path, params).then((r) => (r.error ? (this.unread(), []) : ((r.result?.list ?? []) as any[])));
     const [perps, spots, log] = await Promise.all([get('/v5/execution/list', { category: 'linear', limit: 100 }), get('/v5/execution/list', { category: 'spot', limit: 100 }), get('/v5/account/transaction-log', { accountType: 'UNIFIED', category: 'linear', type: 'TRADE', limit: 50 })]);
     const made = new Map(log.map((x) => [x.tradeId, num(x.cashFlow)]));
     const list = [...perps.map((f) => this.fill(f, false, made.get(f.execId))), ...spots.map((f) => this.fill(f, true))].filter((f): f is ToldFill => f !== null);
@@ -436,10 +439,10 @@ export class BybitConn extends CexConn<BybitHub> {
         this.filled(list.flatMap((f) => (/^(linear|spot)$/.test(f.category) ? (this.fill(f, f.category === 'spot') ?? []) : [])));
         return this.refresh();
       case 'position':
-        this.hold(list.flatMap((x) => this.held(x)), false);
+        this.hold(list.flatMap((x) => this.held(x)));
         return this.refresh();
       case 'wallet':
-        if (list[0]) this.wallet(list[0], false);
+        if (list[0]) this.wallet(list[0]);
     }
   }
 
@@ -530,13 +533,27 @@ export class BybitConn extends CexConn<BybitHub> {
   }
 
   protected async drop(refs: Ref[]): Promise<(string | null)[]> {
-    // A whole position's TP / SL is taken off the position; everything else is an order.
+    // A whole position's TP / SL is taken off the position, and went with one closed by now; everything else is an order.
     const whole = refs.filter((r) => r.order?.positionTpsl);
     const rest = refs.filter((r) => !r.order?.positionTpsl);
-    const off = await pooled(whole, 5, (r) => this.stops(r.m, { positionIdx: this.idx(r.order!.buy, true), tpslMode: 'Full', [/^Take/.test(r.order!.kind) ? 'takeProfit' : 'stopLoss']: '0' }));
+    const off = await pooled(whole, 5, (r) => this.stops(r.m, { positionIdx: this.idx(r.order!.buy, true), tpslMode: 'Full', [/^Take/.test(r.order!.kind) ? 'takeProfit' : 'stopLoss']: '0' }).then((e) => (e && /zero position/i.test(e) ? WORDS['110001']! : e)));
     const no = rest.length ? await this.many('cancel', rest.map((r) => ({ m: r.m, row: { ...this.named(r), ...(r.id && this.filters.has(r.id) ? { orderFilter: this.filters.get(r.id) } : {}) } }))) : [];
     if (!this.streaming()) void this.snapshot();
     return refs.map((r) => (r.order?.positionTpsl ? off[whole.indexOf(r)]! : no[rest.indexOf(r)]!));
+  }
+
+  /** Ten a second is Bybit's most by themselves, and the positions wait for them: forty took four seconds. All at once is one request. */
+  protected override async sweep(refs: Ref[]): Promise<(string | null)[]> {
+    const said = new Map<Ref, string | null>();
+    for (const spot of [false, true]) {
+      const plain = refs.filter((r) => isSpot(r.m.coin) === spot && r.order?.trigger === null);
+      if (plain.length <= 10) continue;
+      const r = await this.rest('POST', '/v5/order/cancel-all', { category: spot ? 'spot' : 'linear', ...(spot ? {} : { settleCoin: 'USDT' }), orderFilter: 'Order' });
+      if (!r.error && r.result?.success !== '0') for (const x of plain) said.set(x, null);
+    }
+    const rest = refs.filter((r) => !said.has(r));
+    const no = rest.length ? await super.sweep(rest) : [];
+    return refs.map((r) => (said.has(r) ? null : no[rest.indexOf(r)]!));
   }
 
   private stops = async (m: Market, set: Params) => (await this.rest('POST', '/v5/position/trading-stop', { category: 'linear', symbol: m.symbol, ...set })).error;
@@ -555,8 +572,7 @@ export class BybitConn extends CexConn<BybitHub> {
     if (no) return no;
     // The whole position's is changed where it is; a part that had come to be all of it goes.
     const old = [...(tp !== null && there.tp ? [there.tp] : []), ...(sl !== null && there.sl ? [there.sl] : [])].filter((l) => !l.order.positionTpsl);
-    if (old.length) await this.drop(old.map((l) => ({ m, id: l.id, cid: null, order: l.order })));
-    return null;
+    return old.length ? this.standIn(m, old) : null;
   }
 
   protected addExit(m: Market, p: Held, tp: boolean, at: number, size: number): Promise<string | null> {
@@ -573,6 +589,19 @@ export class BybitConn extends CexConn<BybitHub> {
   }
 
   // ---- what is over ----
+
+  protected async lookUp(m: Market, cid: string): Promise<Seen | null | string> {
+    const spot = isSpot(m.coin);
+    // The first has those open and the latest of those over, the second the rest.
+    for (const path of ['/v5/order/realtime', '/v5/order/history']) {
+      const r = await this.rest('GET', path, { category: spot ? 'spot' : 'linear', symbol: m.symbol, orderLinkId: cid });
+      if (r.error) return r.error;
+      const o = r.result?.list?.[0];
+      const t = o && this.told(o, spot);
+      if (t) return { ...t, avg: num(o.avgPrice) };
+    }
+    return null;
+  }
 
   protected async past(): Promise<PastOrder[]> {
     const lists = await Promise.all((['linear', 'spot'] as const).map((category) => this.rest('GET', '/v5/order/history', { category, limit: 50 }).then((r) => (r.error ? [] : (r.result.list as any[]).flatMap((o) => this.told(o, category === 'spot') ?? [])))));

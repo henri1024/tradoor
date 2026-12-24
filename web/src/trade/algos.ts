@@ -24,7 +24,7 @@
  * orders stay on the exchange.
  */
 import { baseOf, isSpot, SPOT_QUOTE, type AlgoSpec, type AlgoState, type Books, type Condition, type FromWorker, type Guards, type MarketInfo } from './protocol';
-import { guard, SPOT_REDUCE, TF_MS, throttle, unanswered, type Candle, type Child, type Conn } from './venues/common';
+import { guard, SPOT_REDUCE, TF_MS, throttle, unanswered, type Candle, type Child, type ChildNow, type Conn } from './venues/common';
 
 /** A size summed from fills, in words: 0.018, not 0.018000000000000002. */
 const amt = (n: number): string => String(+n.toFixed(8));
@@ -70,6 +70,29 @@ function spotShort(c: Conn, coin: string, buy: boolean, size: number, worth: num
 const MIN_MOVE_MS = 400;
 /** How long an order just placed counts as resting while the exchange has not shown it. */
 const PENDING_MS = 5_000;
+/** One that was there and is not: how long its last fills may take, where the exchange cannot be asked how it ended. */
+const FILLS_MS = 1_500;
+/** How long the account's own stream has to say it, before the exchange is asked. */
+const ASK_MS = 700;
+/** How often what an algorithm left behind is cancelled again, and for how long. */
+const AGAIN_MS = 2_000;
+const SETTLE_MS = 10 * 60_000;
+
+/** What an algorithm keeps of each order it placed, until it knows how that ended. */
+interface Placed {
+  at: number;
+  size: number;
+  /** Shown resting; and when it was shown no more. */
+  seen: boolean;
+  lost: number;
+  /** The exchange asked what became of it: under way, when next, how often in vain, how often refused. */
+  asking: boolean;
+  next: number;
+  tries: number;
+  refused: number;
+  /** The exchange never had it. */
+  absent: boolean;
+}
 
 abstract class Algo {
   state: AlgoState;
@@ -112,23 +135,45 @@ abstract class Algo {
     return Number((n * t).toPrecision(12));
   }
 
-  /** When each child was placed, and those the exchange has shown resting. */
-  private placed = new Map<string, number>();
-  private seen = new Set<string>();
+  private placed = new Map<string, Placed>();
 
   /**
-   * A child as the exchange has it — but one just placed and not shown yet
-   * counts as resting. Lighter's update comes a few hundred ms after it took
-   * the order; read as gone, a chase placed it again each step (2026-11-15:
-   * 118 orders on testnet). Shown or done, or 5 s unseen, it is read as it is.
+   * A child as the exchange has it. One whose end is not known counts as resting, `unsure`, until it is: read as
+   * gone, what it filled unheard of was bought again. An exchange that can be asked is (its line may have been down
+   * as the order filled); another is waited for: Lighter's update comes a few hundred ms after it took the order, and
+   * a chase placed it again each step (2026-11-15: 118 orders on testnet).
    */
-  protected stateOf(ch: Child) {
-    const st = this.conn?.childState(ch);
-    if (!st) return st;
-    if (!this.placed.has(ch.id)) this.placed.set(ch.id, Date.now());
-    if (st.open) this.seen.add(ch.id);
-    else if (!st.known && !this.seen.has(ch.id) && Date.now() - this.placed.get(ch.id)! < PENDING_MS) return { ...st, open: true, remaining: ch.size - st.filled };
-    return st;
+  protected stateOf(ch: Child): (ChildNow & { unsure?: boolean }) | undefined {
+    const c = this.conn;
+    const st = c?.childState(ch);
+    if (!c || !st) return undefined;
+    const now = Date.now();
+    let p = this.placed.get(ch.id);
+    if (!p) this.placed.set(ch.id, (p = { at: now, size: ch.size, seen: false, lost: 0, asking: false, next: 0, tries: 0, refused: 0, absent: false }));
+    if (st.open) return (p.seen = true), (p.lost = 0), (p.absent = false), st;
+    if ((st.sure ?? st.known) || p.absent) return st;
+    p.lost ||= now;
+    const waits = { ...st, open: true, remaining: Math.max(0, p.size - st.filled) };
+    if (!c.childLook) return now < (p.seen ? p.lost + FILLS_MS : p.at + PENDING_MS) ? waits : st;
+    if (!p.asking && now >= p.next && now - (p.seen ? p.lost : p.at) >= ASK_MS) void this.ask(c, ch, p);
+    return { ...waits, unsure: true };
+  }
+
+  private async ask(c: Conn, ch: Child, p: Placed) {
+    p.asking = true;
+    const from = p.seen ? p.lost : p.at;
+    const said = await c.childLook!(ch).catch(() => 'unanswered' as const);
+    p.asking = false;
+    // Too soon after it was sent, not there may be not there yet; and shown resting since it was asked about, it was
+    // there: believed all the same, what it filled after was bought again.
+    if (said === 'absent' && from === (p.seen ? p.lost : p.at) && Date.now() - from >= PENDING_MS) p.absent = true;
+    else if (said === 'refused') p.refused++;
+    p.next = Date.now() + Math.min(5_000, 500 * 2 ** p.tries++);
+  }
+
+  /** An order the exchange will not say the end of: nothing is sent after it, as it may have filled. */
+  lost(): boolean {
+    return this.children.some((ch) => (this.placed.get(ch.id)?.refused ?? 0) > 5);
   }
 
   /** Children that are done are counted and let go; what open ones filled is counted as it goes. */
@@ -187,19 +232,53 @@ abstract class Algo {
     return this.state.status === 'running' || this.state.status === 'paused';
   }
 
-  /** Its own open orders cancelled. */
+  /** Its own open orders cancelled. What is not known of them yet is settled after. */
   async stop(detail = 'Stopped') {
-    const open = this.children.filter((c) => this.stateOf(c)?.open);
-    if (open.length) await this.conn?.childCancel(open, null);
-    this.account();
     this.finish('stopped', detail);
+    await this.off();
+    this.account();
+    this.onChange();
   }
+
+  private lastOff = 0;
+  /** Its orders that may rest cancelled. */
+  protected async off() {
+    const open = this.children.filter((ch) => ch.tif !== 'Ioc' && this.stateOf(ch)?.open);
+    if (!open.length) return;
+    this.lastOff = Date.now();
+    await this.conn?.childCancel(open, null);
+  }
+
+  /** Over, with an order of its own that is not: its cancel was lost, what it filled is not known, or it is only now on its way. */
+  get settling(): boolean {
+    return !this.live && (this.busy || (this.children.length > 0 && Date.now() - this.state.ended < SETTLE_MS));
+  }
+
+  /** Cancelled until it is off, and what it filled counted. */
+  async settle() {
+    if (this.busy) return;
+    this.busy = true;
+    const was = this.state.filled;
+    try {
+      this.account();
+      if (this.children.length && Date.now() - this.lastOff >= AGAIN_MS) await this.off();
+      this.account();
+      if (!this.children.length) this.settled();
+    } catch {
+      // Asked again on the next round.
+    } finally {
+      this.busy = false;
+      if (this.state.filled !== was || !this.children.length) this.onChange();
+    }
+  }
+  protected settled() {}
 
   async step() {
     if (this.busy || !this.live) return;
     this.busy = true;
     try {
-      await this.run();
+      if (this.lost()) this.finish('failed', 'The exchange does not say what became of an order of it: check it there');
+      else await this.run();
     } catch (e) {
       this.state.detail = e instanceof Error ? e.message : String(e);
     } finally {
@@ -264,15 +343,16 @@ class Chase extends Algo {
     if (!c) return this.finish('failed', 'The account is gone');
     const bs = sides(this.book(), s.buy);
     this.account();
+    if (this.ending) return this.wind(this.ending);
     const left = this.remaining();
-    const open = this.children.find((ch) => this.stateOf(ch)?.open);
+    const open = this.children[0];
     if (!bs) return void (this.state.detail = 'Waiting for a price');
     if (!this.start) this.start = bs.near;
     if (this.small(left, bs.near) && !open) return this.finish('done', `Filled ${amt(this.state.filled)} at ${this.state.avg.toPrecision(6)}`);
     // Out of time: as asked.
-    if (s.minutes > 0 && Date.now() - this.state.started > s.minutes * 60_000) return this.end(open, 'Its time ran out');
+    if (s.minutes > 0 && Date.now() - this.state.started > s.minutes * 60_000) return this.wind('Its time ran out');
     const price = this.target(bs.near, bs.far);
-    if (this.atLimit && open && Math.abs(open.price - price) < this.tick(price) / 2 && (s.buy ? bs.near > price : bs.near < price)) return this.end(open, 'The price went past its limit');
+    if (this.atLimit && open && Math.abs(open.price - price) < this.tick(price) / 2 && (s.buy ? bs.near > price : bs.near < price)) return this.wind('The price went past its limit');
     if (!open) {
       if (Date.now() < this.retry) return;
       const child: Child = { id: c.childId(s.coin), coin: s.coin, buy: s.buy, size: left, price, tif: 'Alo', reduceOnly: s.reduceOnly };
@@ -283,16 +363,22 @@ class Chase extends Algo {
         this.retry = Date.now() + 300;
         return;
       }
-      // Stopped while it was on its way: what stopping cancelled did not have it yet.
-      if (!this.live) return void (await c.childCancel([child], null));
       this.children.push(child);
+      // Stopped while it was on its way: what stopping cancelled did not have it yet.
+      if (!this.live) return this.off();
       this.lastMove = Date.now();
       this.state.detail = `Resting at ${price}`;
       return;
     }
+    const st = this.stateOf(open)!;
+    if (st.unsure) return void (this.state.detail = 'Asking the exchange what became of its order');
     const t = this.tick(price);
     if (Math.abs(open.price - price) >= t * 0.999 && Date.now() - this.lastMove >= MIN_MOVE_MS) {
-      const st = this.stateOf(open)!;
+      if (c.childAnew) {
+        this.lastMove = Date.now();
+        this.state.detail = `Following at ${price}`;
+        return this.off();
+      }
       const moved: Child = { ...open, price, size: st.remaining || open.size };
       const no = await c.childMove(moved, null);
       this.lastMove = Date.now();
@@ -306,14 +392,31 @@ class Chase extends Algo {
     }
   }
 
-  private async end(open: Child | undefined, why: string) {
+  /** Why it ends, once it does; and that the rest went to the market. */
+  private ending = '';
+  private last = false;
+
+  /**
+   * Its end, as asked. A step at a time: its order off, and only once that is over and what it filled is known, the
+   * rest at the market; and done only once that is known as well. Counted sooner, what filled last was bought again.
+   */
+  private async wind(why: string) {
     const s = this.s;
     const c = this.conn!;
-    if (s.onEnd === 'keep') return this.finish('done', `${why}: left resting at ${open?.price ?? '—'}`);
-    if (open) await c.childCancel([open], null);
-    this.account();
+    this.ending = why;
+    if (s.onEnd === 'keep') {
+      const at = this.children[0]?.price;
+      this.children = [];
+      return this.finish('done', `${why}: left resting at ${at ?? '—'}`);
+    }
+    if (this.children.length && !this.last && Date.now() - this.offAt >= AGAIN_MS) {
+      this.offAt = Date.now();
+      await this.off();
+      this.account();
+    }
+    if (this.children.length) return void (this.state.detail = `${why}: ${this.last ? 'the rest is at the market' : 'cancelling its order'}`);
     const left = this.remaining();
-    if (s.onEnd === 'market' && left > 0) {
+    if (s.onEnd === 'market' && left > 0 && !this.last) {
       const bs = sides(this.book(), s.buy);
       if (bs && !this.small(left, bs.far)) {
         const px = this.onGrid(s.buy ? bs.far * (1 + this.guards.slippage) : bs.far * (1 - this.guards.slippage));
@@ -321,12 +424,14 @@ class Chase extends Algo {
         const no = await c.childPlace([child], null);
         if (no && !unanswered(no)) return this.finish('failed', `${why}, and the rest was refused at the market: ${no}`);
         this.children.push(child);
+        this.last = true;
         this.account();
-        return this.finish('done', `${why}: the rest at the market`);
+        if (this.children.length) return;
       }
     }
-    this.finish('done', `${why}: ${this.state.filled > 0 ? `${amt(this.state.filled)} filled, the rest cancelled` : 'cancelled'}`);
+    this.finish('done', this.last ? `${why}: the rest at the market` : `${why}: ${this.state.filled > 0 ? `${amt(this.state.filled)} filled, the rest cancelled` : 'cancelled'}`);
   }
+  private offAt = 0;
 }
 
 class Twap extends Algo {
@@ -355,8 +460,29 @@ class Twap extends Algo {
   }
 
   override async stop(detail = 'Stopped') {
+    this.finish('stopped', detail);
     if (this.chase) await this.chase.stop();
+    this.absorb();
     await super.stop(detail);
+  }
+
+  /** A slice chased, once it is over and what it filled is known: counted, and let go. */
+  private absorb() {
+    if (!this.chase || this.chase.live || this.chase.settling) return;
+    this.done.size += this.chase.state.filled;
+    this.done.value += this.chase.state.filled * this.chase.state.avg;
+    this.chase = null;
+  }
+
+  override lost(): boolean {
+    return super.lost() || !!this.chase?.lost();
+  }
+  override get settling(): boolean {
+    return super.settling || (!this.live && !!this.chase);
+  }
+  override async settle() {
+    if (this.chase) await this.chase.settle(), this.absorb();
+    await super.settle();
   }
 
   protected async run() {
@@ -365,11 +491,10 @@ class Twap extends Algo {
     if (!c) return this.finish('failed', 'The account is gone');
     // A slice being chased: let it run, and count what it filled when it ends.
     if (this.chase) {
-      await this.chase.step();
-      if (this.chase.live) return;
-      this.done.size += this.chase.state.filled;
-      this.done.value += this.chase.state.filled * this.chase.state.avg;
-      this.chase = null;
+      if (this.chase.live) await this.chase.step();
+      else await this.chase.settle();
+      this.absorb();
+      if (this.chase) return;
     }
     this.account();
     // A slice not yet answered for: what it fills is not counted yet, so the next would buy it again.
@@ -458,6 +583,8 @@ class Twap extends Algo {
 /** Orders across a range, or a size as market slices at once: placed in one go, then done — a swarm once its slices are answered for. */
 class OneShot extends Algo {
   private sent = false;
+  /** Why some of them were refused. */
+  private no = '';
 
   protected async run() {
     const s = this.spec;
@@ -466,7 +593,8 @@ class OneShot extends Algo {
     if (this.sent) {
       // The swarm's slices filled or not: done when none is left unanswered, with what they filled.
       this.account();
-      if (!this.children.length) this.finish('done', `${this.state.lotsTotal} slices: ${amt(this.state.filled)} filled${this.state.filled > 0 ? ` at ${this.state.avg.toPrecision(6)}` : ''}`);
+      const got = `${amt(this.state.filled)} filled${this.state.filled > 0 ? ` at ${this.state.avg.toPrecision(6)}` : ''}`;
+      if (!this.children.length) this.no ? this.finish('failed', this.state.filled > 0 ? `${this.no}: ${got}` : this.no) : this.finish('done', `${this.state.lotsTotal} slices: ${got}`);
       return;
     }
     const bs = sides(this.book(), s.buy);
@@ -479,21 +607,32 @@ class OneShot extends Algo {
     // Gate takes ten a second on spot: a stop pressed meanwhile is heard between tens.
     const at = spot ? 10 : 40;
     for (let i = 0; i < list.length; i += at) {
-      if (!this.live) return void (await c.childCancel(list.slice(0, i), null));
-      const no = await c.childPlace(list.slice(i, i + at), null);
+      if (!this.live) return this.off();
+      const some = list.slice(i, i + at);
+      const no = await c.childPlace(some, null);
+      this.children.push(...some);
       if (no) {
+        this.no = no;
+        // The slices that were taken may have filled: over once each is answered for.
+        if (s.kind !== 'scale') return (this.sent = true), void (this.state.detail = no);
         // All or none: a scale cut short by a refusal (the venue's most open orders, margin) took back what it
         // placed, where it had left 49 of 60 orders resting under a "failed" (2026-12-20).
-        if (s.kind === 'scale') await c.childCancel(list.slice(0, i + at), null);
-        return this.finish('failed', s.kind === 'scale' ? `${no}: none of its orders were left` : no);
+        await this.off();
+        return this.finish('failed', `${no}: none of its orders were left`);
       }
     }
-    if (!this.live) return void (await c.childCancel(list, null));
-    this.children.push(...list);
+    if (!this.live) return this.off();
     this.state.lotsDone = this.state.lotsTotal = list.length;
-    if (s.kind === 'scale') return this.finish('done', `${list.length} orders placed from ${list[0]!.price} to ${list[list.length - 1]!.price}`);
+    if (s.kind === 'scale') {
+      this.children = [];
+      return this.finish('done', `${list.length} orders placed from ${list[0]!.price} to ${list[list.length - 1]!.price}`);
+    }
     this.sent = true;
     this.state.detail = `${list.length} slices sent`;
+  }
+
+  protected override settled() {
+    if (this.spec.kind === 'scale' && this.no && this.state.filled > 0) this.state.detail = `${this.no}: ${amt(this.state.filled)} filled before the rest was taken back`;
   }
 
   private make(c: Conn, bs: { near: number; far: number }): Child[] | string {
@@ -729,14 +868,14 @@ export class Runner {
   private run() {
     if (this.timer) return;
     this.timer = setInterval(() => {
-      const live = [...this.algos.values()].filter((a) => a.live);
+      const live = [...this.algos.values()].filter((a) => a.live || a.settling);
       for (const a of this.following) if (!a.live) this.following.delete(a), this.place.want(a.spec.account, a.id, []);
       if (!live.length) {
         clearInterval(this.timer);
         this.timer = 0;
         return;
       }
-      for (const a of live) void a.step();
+      for (const a of live) void (a.live ? a.step() : a.settle());
     }, 200) as unknown as number;
   }
 }

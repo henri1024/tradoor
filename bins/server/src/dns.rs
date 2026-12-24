@@ -60,6 +60,9 @@ const EXCHANGE_DOMAINS: [&str; 28] = [
 /// DNS-over-HTTPS endpoints, by address: asking a resolver for their names would defeat the point.
 const ENDPOINTS: [&str; 2] = ["https://1.1.1.1/dns-query", "https://8.8.8.8/resolve"];
 
+/// How long past its time an address still serves while it is asked for again.
+const STALE_FOR: Duration = Duration::from_secs(900);
+
 pub fn is_exchange_host(host: &str) -> bool {
     EXCHANGE_DOMAINS.iter().any(|d| host == *d || host.strip_suffix(d).is_some_and(|rest| rest.ends_with('.')))
 }
@@ -83,6 +86,23 @@ impl Doh {
         if let Some(ips) = self.cache.lock().ok().and_then(|c| c.get(host).filter(|(_, until)| *until > Instant::now()).map(|(ips, _)| ips.clone())) {
             return Ok(ips);
         }
+        self.ask(host).await
+    }
+
+    /// The addresses last known of an exchange's host and whether they are past their time, asked for again then, by the
+    /// first to notice: an order does not wait for a resolver to say what it said a minute ago.
+    fn known(&self, host: &str) -> Option<(Vec<IpAddr>, bool)> {
+        let now = Instant::now();
+        let mut cache = self.cache.lock().ok()?;
+        let (ips, until) = cache.get_mut(host).filter(|(_, until)| *until + STALE_FOR > now)?;
+        let past = *until <= now;
+        if past {
+            *until = now + Duration::from_secs(10);
+        }
+        Some((ips.clone(), past))
+    }
+
+    async fn ask(&self, host: &str) -> Result<Vec<IpAddr>, String> {
         for endpoint in ENDPOINTS {
             let Ok(url) = reqwest::Url::parse_with_params(endpoint, &[("name", host), ("type", "A")]) else { continue };
             let Ok(res) = self.http.get(url).header("accept", "application/dns-json").send().await else { continue };
@@ -207,7 +227,15 @@ impl Resolve for Resolver {
         let doh = self.0.clone();
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let ips = doh.lookup(&host).await.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+            let ips = match doh.known(&host) {
+                Some((ips, past)) => {
+                    if past {
+                        tokio::spawn(async move { doh.ask(&host).await });
+                    }
+                    ips
+                }
+                None => doh.lookup(&host).await.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?,
+            };
             Ok(Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0))) as Addrs)
         })
     }
@@ -216,6 +244,19 @@ impl Resolve for Resolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_past_its_time_serves_while_one_asks_again() {
+        let doh = Doh::new().unwrap();
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
+        doh.cache.lock().unwrap().insert("api.bitget.com".into(), (vec![ip], ago(5)));
+        doh.cache.lock().unwrap().insert("open-api.bingx.com".into(), (vec![ip], ago(1000)));
+        assert_eq!(doh.known("api.bitget.com"), Some((vec![ip], true)), "the first is told to ask again");
+        assert_eq!(doh.known("api.bitget.com"), Some((vec![ip], false)), "the others are not, for a while");
+        assert_eq!(doh.known("open-api.bingx.com"), None, "one long past is no use");
+        assert_eq!(doh.known("fapi.bitunix.com"), None);
+    }
 
     #[test]
     fn only_exchange_names_go_over_https() {

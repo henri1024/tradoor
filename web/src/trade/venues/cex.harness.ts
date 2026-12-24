@@ -72,6 +72,17 @@ export interface Rig {
   refuse: (match: RegExp, code: string | number, msg?: string, times?: number) => void;
 }
 
+/** An exchange's hub with its two markets listed, nothing opened, and an account on it. */
+export function venue(name: Name, env: unknown): { hub: any; conn: () => any } {
+  const Hub = { binance: BinanceHub, bybit: BybitHub, okx: OkxHub, bingx: BingxHub, bitunix: BitunixHub }[name] as any;
+  const Conn = { binance: BinanceConn, bybit: BybitConn, okx: OkxConn, bingx: BingxConn, bitunix: BitunixConn }[name] as any;
+  const hub = new Hub('mainnet', env);
+  const [perps, spots] = name === 'binance' ? [readPerps([BN_PERP]), readSpots([BN_SPOT])] : name === 'bybit' ? [bybitMarkets([BY_PERP], false), bybitMarkets([BY_SPOT], true)] : name === 'bingx' ? [bingxPerps([BX_PERP]), bingxSpots([BX_SPOT])] : name === 'bitunix' ? [readPairs([BU_PERP], [{ symbol: 'BTCUSDT', lastPrice: '45000' }]), []] : [okxMarkets([OK_PERP], false), okxMarkets([OK_SPOT], true)];
+  hub.list(perps, hub.bySymbol);
+  hub.list(spots, hub.spotBySymbol);
+  return { hub, conn: () => new Conn({ id: 'acct', venue: name, network: 'mainnet', owner: 'key', label: `${name} 1`, mode: 'trade', agent: 'key', validUntil: 0, created: 0 } as AccountRef, hub) };
+}
+
 export function rig(name: Name): Rig {
   const sent: Sent[] = [];
   const notes: Rig['notes'] = [];
@@ -85,11 +96,7 @@ export function rig(name: Name): Rig {
     expires: (account: string, until: number) => dates.push([account, until]),
     auth: () => ({}),
   };
-  const Hub = { binance: BinanceHub, bybit: BybitHub, okx: OkxHub, bingx: BingxHub, bitunix: BitunixHub }[name] as any;
-  const hub = new Hub('mainnet', env);
-  const [perps, spots] = name === 'binance' ? [readPerps([BN_PERP]), readSpots([BN_SPOT])] : name === 'bybit' ? [bybitMarkets([BY_PERP], false), bybitMarkets([BY_SPOT], true)] : name === 'bingx' ? [bingxPerps([BX_PERP]), bingxSpots([BX_SPOT])] : name === 'bitunix' ? [readPairs([BU_PERP], [{ symbol: 'BTCUSDT', lastPrice: '45000' }]), []] : [okxMarkets([OK_PERP], false), okxMarkets([OK_SPOT], true)];
-  hub.list(perps, hub.bySymbol);
-  hub.list(spots, hub.spotBySymbol);
+  const { hub, conn } = venue(name, env);
   hub.books = { BTC: { bid: 45_000, ask: 45_000.1 }, 'BTC/USDT': { bid: 45_010, ask: 45_010.1 } };
   hub.marks = { BTC: 45_000 };
 
@@ -122,7 +129,7 @@ export function rig(name: Name): Rig {
       const data = /cancel_orders/.test(op) ? { successList: rows, failureList: [] } : /get_pending_orders|get_history/.test(op) ? (/tpsl/.test(op) ? [] : { orderList: [], tradeList: [] }) : /place|modify/.test(op) ? { orderId: '901', clientId: rows[0].clientId } : /positions|settings/.test(op) ? [] : {};
       return { code: 0, msg: 'Success', data };
     }
-    if (/^GET/.test(op)) return { code: '0', data: [] };
+    if (/^GET/.test(op)) return { code: String(r?.code ?? 0), msg: r?.msg ?? '', data: [] };
     return { code: r ? '1' : '0', msg: '', data: rows.map(() => ({ sCode: r ? String(r.code) : '0', sMsg: r?.msg ?? '' })) };
   };
   hub.reach.signed = async (_: unknown, _host: string, req: any) => {
@@ -147,8 +154,7 @@ export function rig(name: Name): Rig {
       return answer(op, rows, true);
     },
   });
-  const Conn = { binance: BinanceConn, bybit: BybitConn, okx: OkxConn, bingx: BingxConn, bitunix: BitunixConn }[name] as any;
-  const c = new Conn({ id: 'acct', venue: name, network: 'mainnet', owner: 'key', label: `${name} 1`, mode: 'trade', agent: 'key', validUntil: 0, created: 0 } as AccountRef, hub);
+  const c = conn();
   // Followed as the hub would, with no socket opened.
   hub.conns.set('acct', c);
   c.stopped = false;
@@ -156,8 +162,8 @@ export function rig(name: Name): Rig {
   c.user = line();
   if (name === 'okx') (c.algos = line()), (c.level = '2');
   else if (!BY_REST.includes(name)) c.orders = line();
-  if (name === 'bingx') (c.spot.line = line()), (c.spot.fillsRead = true);
-  if (name === 'binance') (c.spot.line = line()), (c.spot.fillsRead = true), (c.weekRead = c.leveragesAsked = true);
+  if (name === 'bingx') (c.spot.line = line()), (c.spot.fillsRead = 'yes');
+  if (name === 'binance') (c.spot.line = line()), (c.spot.fillsRead = 'yes'), (c.weekRead = c.leveragesAsked = true);
   const now = 1_700_000_000_000;
   const f = (v: number | undefined) => String(v ?? 0);
 
@@ -205,12 +211,12 @@ export function rig(name: Name): Rig {
     if (name === 'bingx') {
       // One-way, its stream may leave out which way a position is: the list says.
       if (side || !size) return c.hear({ e: 'ACCOUNT_UPDATE', a: { P: [{ s: 'BTC-USDT', pa: f(Math.abs(size)), ep: f(entry), up: f(pnl), mt: cross ? 'cross' : 'isolated', ps: side ? at.toUpperCase() : 'BOTH' }] } });
-      return c.hold(c.held({ symbol: 'BTC-USDT', positionSide: 'BOTH', isolated: !cross, positionAmt: f(size), avgPrice: f(entry), unrealizedProfit: f(pnl), positionValue: f(Math.abs(size * mark)), leverage: 10, margin: '45', liquidationPrice: 40000 }), false);
+      return c.hold(c.held({ symbol: 'BTC-USDT', positionSide: 'BOTH', isolated: !cross, positionAmt: f(size), avgPrice: f(entry), unrealizedProfit: f(pnl), positionValue: f(Math.abs(size * mark)), leverage: 10, margin: '45', liquidationPrice: 40000 }));
     }
     if (name === 'bitunix') {
       const row = { positionId: side ? `p${at}` : 'p1', symbol: 'BTCUSDT', side: at.toUpperCase(), qty: f(Math.abs(size)), leverage: '10', marginMode: cross ? 'CROSS' : 'ISOLATION', margin: '45', unrealizedPNL: f(pnl), funding: '-0.1' };
       if (!size) return c.hear({ ch: 'position', data: { ...row, event: 'CLOSE' } });
-      return c.hold(c.held({ ...row, avgOpenPrice: f(entry), liqPrice: '40000' }), false);
+      return c.hold(c.held({ ...row, avgOpenPrice: f(entry), liqPrice: '40000' }));
     }
     return c.hear({ arg: { channel: 'positions' }, data: [{ instId: 'BTC-USDT-SWAP', posId: side ? `p-${at}` : 'p1', posSide: side ?? 'net', pos: f(side ? Math.abs(size) / 0.01 : size / 0.01), avgPx: f(entry), markPx: f(mark), upl: f(pnl), lever: '10', mgnMode: cross ? 'cross' : 'isolated', imr: '45', margin: '45', liqPx: '40000', fundingFee: '-0.1' }] });
   };
@@ -229,7 +235,7 @@ export function rig(name: Name): Rig {
   const own = (btc: number, usdt: number) => {
     if (name === 'binance') c.spot.hear({ e: 'outboundAccountPosition', B: [{ a: 'BTC', f: f(btc), l: '0' }, { a: 'USDT', f: f(usdt), l: '0' }] });
     else if (name === 'bybit') c.hear({ topic: 'wallet', data: [{ totalEquity: '1000', totalInitialMargin: '0', totalAvailableBalance: f(usdt), coin: [{ coin: 'BTC', walletBalance: f(btc), locked: '0', usdValue: f(btc * 45_000) }, { coin: 'USDT', walletBalance: f(usdt), locked: '0', usdValue: f(usdt) }] }] });
-    else if (name === 'bingx') c.own([{ asset: 'BTC', amount: btc, available: btc, value: btc * 45_000 }, { asset: 'USDT', amount: usdt, available: usdt, value: usdt }], true);
+    else if (name === 'bingx') c.own([{ asset: 'BTC', amount: btc, available: btc, value: btc * 45_000 }, { asset: 'USDT', amount: usdt, available: usdt, value: usdt }]);
     else if (name !== 'bitunix') c.hear({ arg: { channel: 'account' }, data: [{ totalEq: '1000', details: [{ ccy: 'BTC', cashBal: f(btc), eq: f(btc), availBal: f(btc), eqUsd: f(btc * 45_000) }, { ccy: 'USDT', cashBal: f(usdt), eq: f(usdt), availBal: f(usdt), availEq: f(usdt), eqUsd: f(usdt) }] }] });
     c.spotKnown = true;
   };

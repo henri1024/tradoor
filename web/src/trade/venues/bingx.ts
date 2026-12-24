@@ -10,9 +10,9 @@
  * request, under a new id, and here it stays the same order.
  */
 import { isSpot, type AccountRef, type FundingPay, type Network, type OpenOrder, type PastOrder } from '../protocol';
-import { Api, cidIn, GONE, HOSTS, idIn, isOpen, json, KEY_REFUSED, MODE, movedOf, PING, refusal, SPOT_PING, statusOf, TAKEN, TIF_IN, unmoved, Word, WORDS, yes, type Answer, type Op, type Params } from './bingx-api';
+import { Api, cidIn, GONE, HOSTS, idIn, isOpen, json, KEY_REFUSED, MODE, movedOf, offOn, PING, refusal, SPOT_PING, statusOf, TAKEN, TIF_IN, unmoved, Word, WORDS, yes, type Answer, type Op, type Params } from './bingx-api';
 import { BingxSpot } from './bingx-spot';
-import { CexConn, CexHub, chunks, decimals, fixed, keepKey, pooled, px, qty, type Ask, type Creds, type Held, type Leg, type Market, type Ref, type StopAsk, type Told, type ToldFill } from './cex';
+import { CexConn, CexHub, chunks, decimals, fixed, keepKey, pooled, px, qty, type Ask, type Creds, type Held, type Leg, type Market, type Ref, type Seen, type StopAsk, type Told, type ToldFill } from './cex';
 import { num, ownFault, TF_MS, throttle, unanswered, type Candle, type Env } from './common';
 import { Feed, Line, Reach } from './reach';
 
@@ -207,13 +207,15 @@ export class BingxConn extends CexConn<BingxHub> {
     this.spot = new BingxSpot(hub, this.api, {
       listen: () => this.listen(),
       tell: (list, asked) => this.tell(list, asked === undefined ? undefined : { of: (o) => isSpot(o.coin), asked }),
-      pushes: () => this.pushes,
-      forget: (id) => (this.open.delete(id), this.listOrders()),
-      own: (list) => this.own(list, true),
+      pushes: () => this.asking(),
+      forget: (id) => this.forget(id),
+      renamed: (cid, to, id, filled) => this.renamed(cid, to, id, filled),
+      own: (list, asked) => this.own(list, { asked }),
       filled: (list) => this.filled(list),
       usdOf: (asset, coin, at) => this.usdOf(asset, coin, at),
       atMarket: this.atMarket,
       known: () => ((this.spotKnown = true), this.changed()),
+      unread: () => this.unread(),
       reopen: () => this.reopen(),
       complain: (why) => this.complain(why),
     });
@@ -268,15 +270,17 @@ export class BingxConn extends CexConn<BingxHub> {
 
   private keyOf = (symbol: string, side: 'long' | 'short'): string => (this.hedge ? `${symbol}:${side}` : symbol);
 
-  protected async readAccount(quiet = true) {
+  protected async readAccount(quiet = true): Promise<boolean> {
+    const asked = this.asking();
     const { asset } = this.hub.hosts;
     const [b, p] = await Promise.all([this.api.ask('balance', { currency: asset }, quiet), this.api.ask('positions', { currency: asset }, quiet)]);
-    this.readFigures(b, p);
+    const known = this.readFigures(b, p, asked);
     this.readPaid();
+    return known;
   }
 
-  private readFigures(b: Answer, p: Answer): boolean {
-    if (!p.error) this.hold(((p.result ?? []) as any[]).flatMap((x) => this.held(x)), true);
+  private readFigures(b: Answer, p: Answer, asked: number): boolean {
+    if (!p.error) this.hold(((p.result ?? []) as any[]).flatMap((x) => this.held(x)), { asked });
     if (!b.error) {
       const rows = (Array.isArray(b.result) ? b.result : [b.result?.balance ?? b.result]) as any[];
       const x = rows.find((r) => r?.asset === this.hub.hosts.asset) ?? {};
@@ -302,25 +306,29 @@ export class BingxConn extends CexConn<BingxHub> {
     return [[key, { coin: m.coin, size, side, entry, value: num(x.positionValue) || Math.abs(size * entry + pnl), pnl, roe: margin > 0 ? pnl / margin : 0, liquidation: num(x.liquidationPrice) || null, leverage, cross, margin, funding: this.positions.get(key)?.funding ?? 0 }]];
   }
 
+  protected override spotWhole = () => this.spot.whole();
+
   protected async readAll(): Promise<boolean> {
     const { asset: currency } = this.hub.hosts;
-    const asked = this.pushes;
+    // Beside it, not after: a request here that is not answered is not to hold spot up as well.
+    this.spot.read();
+    const asked = this.asking();
     const [mode, b, p, open] = await Promise.all([this.api.ask('mode'), this.api.ask('balance', { currency }), this.api.ask('positions', { currency }), this.api.ask('open', { currency })]);
     const no = [b, p, open].find((x) => x.error)?.error;
     if (no) this.complain(no);
     if (!mode.error) this.setHedge(yes(mode.result?.dualSidePosition));
-    const known = this.readFigures(b, p);
+    const known = this.readFigures(b, p, asked);
     if (!open.error) this.listed(open.result, asked);
     void this.readFills().then(() => this.readPaid(), () => {});
-    this.spot.read();
     return known && !open.error;
   }
 
   /** The open orders alone: a stop's change on the stream says too little of it. */
   private async readOpen() {
-    const asked = this.pushes;
+    const asked = this.asking();
     const r = await this.api.ask('open', { currency: this.hub.hosts.asset }).catch(() => null);
-    if (r && !r.error) this.listed(r.result, asked);
+    if (!r || r.error) return this.unread();
+    this.listed(r.result, asked);
   }
 
   private listed(result: any, asked: number) {
@@ -343,7 +351,7 @@ export class BingxConn extends CexConn<BingxHub> {
     const now = Date.now();
     const span = { startTs: this.filledTo ? this.filledTo - 60_000 : now - 7 * 86_400_000 + 60_000, endTs: now + 60_000, currency: this.hub.hosts.asset, pageSize: 1000 };
     const first = await this.api.ask('fills', { ...span, pageIndex: 1 });
-    if (first.error) return;
+    if (first.error) return this.unread();
     const pages = Math.ceil(num(first.result?.total) / 1000);
     const rows = (first.result?.fill_history_orders ?? []) as any[];
     if (pages > 1) for (const r of await Promise.all([...new Set([pages - 1, pages])].filter((n) => n > 1).map((pageIndex) => this.api.ask('fills', { ...span, pageIndex })))) if (!r.error) rows.push(...(r.result?.fill_history_orders ?? []));
@@ -408,13 +416,15 @@ export class BingxConn extends CexConn<BingxHub> {
     if (!t) return;
     // The new order in a moved one's place is there: the old one is not shown beside it.
     const old = t.open ? this.instead.get(row.cid) : undefined;
-    if (old) this.open.delete(old), this.instead.delete(row.cid);
+    if (old) this.forget(old), this.instead.delete(row.cid);
     if (!t.open && !this.asked.has(id)) {
       const why = row.status === 'EXPIRED' ? 'it expired' : row.status === 'FAILED' || row.status === 'REJECTED' ? 'BingX could not place it' : sent?.tif === 'Ioc' ? 'what did not fill at once was cancelled' : sent?.tif === 'Alo' && !row.filled && Date.now() - sent.at < 5_000 ? 'post only, and it would have crossed the book' : '';
       if (why && row.status !== 'FILLED') t.why = why;
     }
     if (!t.open && this.moving.has(id)) this.moving.set(id, t);
     else this.tell([t]);
+    // Not from here, a stop that fired or one of the app's: whether it only closes, in one-way mode the list alone says.
+    if (t.open && !was && !sent && !this.hedge && o.ro === undefined) this.openSoon();
   }
 
   /** A position's new size and entry come at once; its margin and liquidation price are read again. */
@@ -435,7 +445,6 @@ export class BingxConn extends CexConn<BingxHub> {
         const margin = was && was.size ? (was.margin * Math.abs(size)) / Math.abs(was.size) : leverage > 0 ? value / leverage : 0;
         return [[key, { coin: m.coin, size, side, entry, value, pnl, roe: margin > 0 ? pnl / margin : 0, liquidation: was?.liquidation ?? null, leverage, cross: !/isolated/i.test(x.mt ?? ''), margin, funding: was?.funding ?? 0 }]];
       }),
-      false,
     );
     this.refresh();
   }
@@ -562,8 +571,11 @@ export class BingxConn extends CexConn<BingxHub> {
     // Filled in part on the way, it is left alone: the size asked for would be more than the rest.
     const only = async (cancelRestrictions: string) => movedOf(await this.api.ask('move', { ...params, cancelRestrictions }));
     const partly = !!r.order && r.order.size < r.order.origSize;
-    let done = await only(partly ? 'ONLY_PARTIALLY_FILLED' : this.resting);
-    if (!partly && !done.off && done.why !== GONE && !unanswered(done.why!) && !KEY_REFUSED.test(done.why!) && !/fewer requests/.test(done.why!)) {
+    // One filling already may fill more on the way: off first, and what its cancel says is left goes on.
+    let done = await (partly
+      ? offOn(r, price, () => this.api.ask('cancel', { symbol: r.m.symbol, ...(from ? { orderId: from } : { clientOrderId: wire! }) }), (rest) => this.api.ask('order', this.limit(r.m, buy, rest, price, tif, sent?.reduceOnly ?? !!r.order?.reduceOnly, id)))
+      : only(this.resting));
+    if (!partly && !done.off && done.why !== GONE && !unanswered(done.why!) && !KEY_REFUSED.test(done.why!) && !/fewer requests|was not sent/.test(done.why!)) {
       const other = this.resting === 'ONLY_PENDING' ? 'ONLY_NEW' : 'ONLY_PENDING';
       const again = await only(other);
       if (again.off) this.resting = other;
@@ -573,19 +585,17 @@ export class BingxConn extends CexConn<BingxHub> {
     if (from) this.moving.delete(from);
     if (!done.on) {
       this.instead.delete(id);
+      if (cid && unanswered(done.why!)) this.renamed(cid, id, from, null);
       if (ended) this.tell([ended]);
       if (!this.streaming()) void this.snapshot();
       return unmoved(done);
     }
     if (cid) this.latest.set(cid, id);
-    if (from) this.replaced.add(from), this.open.delete(from), this.listOrders();
+    if (from) this.replaced.add(from), this.forget(from);
+    if (cid) this.renamed(cid, id, from, done.had);
     if (!this.streaming()) void this.snapshot();
     this.word.due(since, [null]);
-    // More of it had filled than was known when it was asked: the new one gives that back.
-    const over = partly ? num((done.filled - (r.order!.origSize - r.order!.size)).toFixed(r.m.szDecimals)) : 0;
-    if (over < r.m.step / 2) return null;
-    const next: Ref = { m: r.m, id: done.id || null, cid, order: { ...r.order!, size: num((left - over).toFixed(r.m.szDecimals)), origSize: left - over } };
-    return next.order!.size >= r.m.minQty && next.order!.size * price >= r.m.minUsd ? this.amend(next, price, next.order!.size, buy) : (await this.drop([next]))[0]!;
+    return null;
   }
 
   protected async drop(refs: Ref[]): Promise<(string | null)[]> {
@@ -689,6 +699,15 @@ export class BingxConn extends CexConn<BingxHub> {
   }
 
   // ---- what is over ----
+
+  protected async lookUp(m: Market, cid: string): Promise<Seen | null | string> {
+    if (isSpot(m.coin)) return this.spot.lookUp(m, cid);
+    const r = await this.api.ask('one', { symbol: m.symbol, clientOrderId: cid });
+    if (r.error) return r.error;
+    const o = r.result?.order ?? r.result;
+    const t = idIn(o) ? this.told(this.rowOf(o)) : null;
+    return t && { ...t, avg: num(o.avgPrice) };
+  }
 
   protected async past(): Promise<PastOrder[]> {
     const [r, spot] = await Promise.all([this.api.ask('past', { limit: 200, currency: this.hub.hosts.asset }), this.spot.past()]);
