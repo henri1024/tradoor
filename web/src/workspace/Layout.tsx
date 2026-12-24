@@ -19,7 +19,7 @@ import { doc, focusedPanelId, focusPanel, marketOf, maximized, setMaximized, set
 import { tl, tlf, tlx } from '../lib/i18n';
 
 // A phone's shell: only a phone needs it, so the wide screen's first download does not carry it.
-const Dock = lazy(() => import('./Dock').then((m) => ({ default: m.Dock })));
+const Dock = lazy(() => import('./DockPanel').then((m) => ({ default: m.Dock })));
 const MobileShell = lazy(() => import('./MobileShell').then((m) => ({ default: m.MobileShell })));
 // Side panels, fetched when a layout shows one: the chart and watchlist come first.
 const EconPanel = lazy(() => import('../panels/EconPanel').then((m) => ({ default: m.EconPanel })));
