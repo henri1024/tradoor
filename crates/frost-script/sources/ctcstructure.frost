@@ -11,6 +11,22 @@ input setupTf = "1h" from "1h", "4h", "1D" "Setup timeframe"
 input swingMode = "Wait when ambiguous" from "Wait when ambiguous", "Use fixed heuristic" "Swing role"
 input chochMode = "Possible shift · await structure" from "Possible shift · await structure", "Switch bias on confirmed CHOCH" "CHOCH transition"
 input tablePos = "Top right" from "Top right", "Top left", "Bottom right", "Bottom left" "Table position"
+input legsToKeep = 12 min 0 max 100 "Recent legs per layer (0 hides)"
+
+fn keepLeg(highBar, highPrice, lowBar, lowPrice, col, weight, pattern, replace) {
+  state legs = list()
+  if replace and legs.size() > 0 {
+    delete(legs.pop())
+  }
+  if legs.size() >= legsToKeep {
+    delete(legs.shift())
+  }
+  highFirst = highBar < lowBar
+  leg = line(highFirst ? highBar : lowBar, highFirst ? highPrice : lowPrice,
+    highFirst ? lowBar : highBar, highFirst ? lowPrice : highPrice,
+    color = col, width = weight, style = pattern)
+  legs.push(leg)
+}
 
 // This detector is called once per independently sampled timeframe. In the
 // higher-timeframe calls, update is true only at a new timeframe boundary and
@@ -36,6 +52,9 @@ fn structure(o, h, l, c, update, enabled, drawTrendlines) {
   state internalLow = na
   state internalHighBar = na
   state internalLowBar = na
+  state lastInternalSide = 0
+  state drawnValidHighBar = -1
+  state drawnValidLowBar = -1
   state internalHighBroken = false
   state internalLowBroken = false
   state bias = 0
@@ -61,31 +80,30 @@ fn structure(o, h, l, c, update, enabled, drawTrendlines) {
       if lowCount > 1 and swingMode == "Wait when ambiguous" {
         eventText = "WAIT · swing role ambiguous"
         ambiguousWait = true
-        lowAmbiguous = true
       } else {
         validLow = candidateLow
         validLowBar = candidateLowBar
         lowBroken = false
-        candidateLow = na
-        candidateLowBar = na
-        lowCount = 0
-        lowAmbiguous = false
       }
+      // The opposing close ends this candidate sequence even when no pivot can be promoted.
+      candidateLow = na
+      candidateLowBar = na
+      lowCount = 0
+      lowAmbiguous = false
     }
     if not isna(candidateHigh) and not isna(lowNeed) and c < lowNeed {
       if highCount > 1 and swingMode == "Wait when ambiguous" {
         eventText = "WAIT · swing role ambiguous"
         ambiguousWait = true
-        highAmbiguous = true
       } else {
         validHigh = candidateHigh
         validHighBar = candidateHighBar
         highBroken = false
-        candidateHigh = na
-        candidateHighBar = na
-        highCount = 0
-        highAmbiguous = false
       }
+      candidateHigh = na
+      candidateHighBar = na
+      highCount = 0
+      highAmbiguous = false
     }
     sampleHigh.push(h)
     sampleLow.push(l)
@@ -99,17 +117,34 @@ fn structure(o, h, l, c, update, enabled, drawTrendlines) {
       isHigh = true
       isLow = true
       for i = 0 to window - 1 {
-        if i != rightLen and sampleHigh.get(i) >= centerHigh {
+        if i != leftLen and sampleHigh.get(i) >= centerHigh {
           isHigh = false
         }
-        if i != rightLen and sampleLow.get(i) <= centerLow {
+        if i != leftLen and sampleLow.get(i) <= centerLow {
           isLow = false
         }
       }
-      if isHigh {
+      // OHLC cannot order a high and low confirmed on the same candle.
+      internalTurnHigh = isHigh and not isLow and (lastInternalSide != 1 or centerHigh > internalHigh)
+      internalTurnLow = isLow and not isHigh and (lastInternalSide != -1 or centerLow < internalLow)
+      if internalTurnHigh {
         internalHigh = centerHigh
         internalHighBar = bar - rightLen
         internalHighBroken = false
+      }
+      if internalTurnLow {
+        internalLow = centerLow
+        internalLowBar = bar - rightLen
+        internalLowBroken = false
+      }
+      if internalTurnHigh or internalTurnLow {
+        side = internalTurnHigh ? 1 : -1
+        if drawTrendlines and legsToKeep > 0 and not isna(internalHighBar) and not isna(internalLowBar) {
+          keepLeg(internalHighBar, internalHigh, internalLowBar, internalLow, #2962ff, 1.5, dotted, lastInternalSide == side)
+        }
+        lastInternalSide = side
+      }
+      if isHigh {
         priorPivotHigh = lastPivotHigh
         lastPivotHigh = centerHigh
         highCount = highCount + 1
@@ -138,9 +173,6 @@ fn structure(o, h, l, c, update, enabled, drawTrendlines) {
         }
       }
       if isLow {
-        internalLow = centerLow
-        internalLowBar = bar - rightLen
-        internalLowBroken = false
         priorPivotLow = lastPivotLow
         lastPivotLow = centerLow
         lowCount = lowCount + 1
@@ -174,30 +206,35 @@ fn structure(o, h, l, c, update, enabled, drawTrendlines) {
       if lowCount > 1 and swingMode == "Wait when ambiguous" {
         eventText = "WAIT · swing role ambiguous"
         ambiguousWait = true
-        lowAmbiguous = true
       } else {
         validLow = candidateLow
         validLowBar = candidateLowBar
         lowBroken = false
-        candidateLow = na
-        candidateLowBar = na
-        lowCount = 0
-        lowAmbiguous = false
       }
+      candidateLow = na
+      candidateLowBar = na
+      lowCount = 0
+      lowAmbiguous = false
     }
     if not isna(candidateHigh) and not isna(lowNeed) and c < lowNeed {
       if highCount > 1 and swingMode == "Wait when ambiguous" {
         eventText = "WAIT · swing role ambiguous"
         ambiguousWait = true
-        highAmbiguous = true
       } else {
         validHigh = candidateHigh
         validHighBar = candidateHighBar
         highBroken = false
-        candidateHigh = na
-        candidateHighBar = na
-        highCount = 0
-        highAmbiguous = false
+      }
+      candidateHigh = na
+      candidateHighBar = na
+      highCount = 0
+      highAmbiguous = false
+    }
+    if drawTrendlines and legsToKeep > 0 and validHigh > validLow and validHighBar != validLowBar {
+      if validHighBar != drawnValidHighBar or validLowBar != drawnValidLowBar {
+        keepLeg(validHighBar, validHigh, validLowBar, validLow, #ff9800, 2, solid, false)
+        drawnValidHighBar = validHighBar
+        drawnValidLowBar = validLowBar
       }
     }
     if not ambiguousWait and not isna(internalHigh) and not internalHighBroken and h > internalHigh {
@@ -260,23 +297,6 @@ fn structure(o, h, l, c, update, enabled, drawTrendlines) {
     }
   }
 
-  if enabled and drawTrendlines and islast {
-    if not isna(validHighBar) and not isna(validLowBar) {
-      if validHighBar < validLowBar {
-        line(validHighBar, validHigh, validLowBar, validLow, color = #ff9800, width = 2)
-      } else {
-        line(validLowBar, validLow, validHighBar, validHigh, color = #ff9800, width = 2)
-      }
-    }
-    if not isna(internalHighBar) and not isna(internalLowBar) {
-      if internalHighBar < internalLowBar {
-        line(internalHighBar, internalHigh, internalLowBar, internalLow, color = #2962ff, width = 1.5, style = dotted)
-      } else {
-        line(internalLowBar, internalLow, internalHighBar, internalHigh, color = #2962ff, width = 1.5, style = dotted)
-      }
-    }
-  }
-
   biasText = bias == 1 ? "Bullish" : bias == -1 ? "Bearish" : "Not established"
   highText = not isna(validHigh) ? (highBroken ? "High (broken) " : "High ") + str(round(validHigh, 2)) : "WAIT valid high"
   lowText = not isna(validLow) ? (lowBroken ? "Low (broken) " : "Low ") + str(round(validLow, 2)) : "WAIT valid low"
@@ -331,7 +351,7 @@ if islast {
   cell(0, 4, "IDM/setup · " + setupTf, white, #252b36)
   cell(1, 4, showSetup ? (setupReady ? setupIdm + " · " + setupStatus : "Choose a timeframe above chart") : "OFF", white, #252b36)
   cell(0, 5, "Method limits", white, #252b36)
-  cell(1, 5, "Internal pivot proxy · HTFs must be above chart · gaps unchecked", white, #252b36)
+  cell(1, 5, "Internal legs use a pivot proxy · HTF gaps unchecked", white, #252b36)
   cell(0, 6, "Channel wording", white, #252b36)
   cell(1, 6, "Channel says body break; close beyond is this setting's rule", white, #252b36)
   cell(0, 7, "Swing role", white, #252b36)

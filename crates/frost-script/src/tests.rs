@@ -1249,17 +1249,76 @@ fn ctcstructure_waits_on_ambiguous_swings_until_the_heuristic_is_selected() {
         taker_buy: None,
     }).collect();
     let mut inputs = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let wait = run_source_with("ctcstructure", &inputs, &bars);
+    let wait = run_source_with("ctcstructure", &inputs, &bars[..8]);
     let wait_text = wait.table.unwrap().cells.into_iter().map(|cell| cell.text).collect::<Vec<_>>().join(" ");
     assert!(wait_text.contains("swing role ambiguous"), "{wait_text}");
+    let recovered = run_source_with("ctcstructure", &inputs, &bars).table.unwrap();
+    let range = &recovered.cells.iter().find(|cell| cell.col == 1 && cell.row == 1).unwrap().text;
+    assert!(range.contains("Low 79") && range.contains("WAIT valid high"), "an expired ambiguity must not promote the disputed high or block later validation: {range}");
+    assert!(!range.contains("role ambiguous"), "ambiguity clears when the disputed move ends: {range}");
     inputs[6] = 1.0;
-    let heuristic = run_source_with("ctcstructure", &inputs, &bars);
+    let mut one_leg = inputs.to_vec();
+    one_leg.push(1.0);
+    let heuristic = run_source_with("ctcstructure", &one_leg, &bars);
     let heuristic_text = heuristic.table.unwrap().cells.into_iter().map(|cell| cell.text).collect::<Vec<_>>().join(" ");
     assert!(heuristic_text.contains("High (broken) 113"), "the fixed heuristic chooses the highest confirmed candidate: {heuristic_text}");
     let trendlines: Vec<_> = heuristic.lines.iter().filter(|line| line.x1 != line.x2 && line.y1 != line.y2).collect();
     assert_eq!(trendlines.len(), 2, "draw one external and one internal swing trendline: {:?}", heuristic.lines);
     assert!(trendlines.iter().all(|line| line.x1 == 5.0 && line.y1 == 113.0 && line.x2 == 7.0 && line.y2 == 79.0), "both lines use the pivot bars, not the current bar: {trendlines:?}");
     assert_ne!(trendlines[0].style, trendlines[1].style, "the internal dotted line is visually distinct from the external line");
+}
+
+#[test]
+fn ctcstructure_keeps_recent_internal_legs_with_asymmetric_pivot_settings() {
+    let prices = [100.0, 110.0, 105.0, 100.0, 90.0, 95.0, 94.0, 96.0, 110.0, 105.0, 100.0, 88.0, 95.0, 100.0, 99.0];
+    let bars: Vec<Candle> = prices.iter().enumerate().map(|(i, &price)| Candle {
+        open_time: i as i64 * HOUR,
+        open: price,
+        high: price + 1.0,
+        low: price - 1.0,
+        close: price,
+        volume: 1.0,
+        quote_volume: None,
+        taker_buy: None,
+    }).collect();
+    let mut inputs = [1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0];
+    let internal_legs = |inputs: &[f64]| run_source("ctcstructure", inputs, &bars).lines.into_iter()
+        .filter(|line| line.style == 2)
+        .map(|line| (line.x1, line.y1, line.x2, line.y2)).collect::<Vec<_>>();
+    let full = internal_legs(&inputs);
+    assert_eq!(full, [(1.0, 111.0, 4.0, 89.0), (4.0, 89.0, 8.0, 111.0), (8.0, 111.0, 11.0, 87.0)]);
+    inputs[9] = 2.0;
+    assert_eq!(internal_legs(&inputs), full[1..]);
+    inputs[9] = 0.0;
+    assert!(internal_legs(&inputs).is_empty());
+}
+
+#[test]
+fn ctcstructure_keeps_recent_validated_external_ranges() {
+    let prices = [100.0, 110.0, 100.0, 90.0, 100.0, 112.0, 100.0, 80.0, 90.0, 115.0, 95.0, 70.0, 95.0, 120.0, 110.0];
+    let bars: Vec<Candle> = prices.iter().enumerate().map(|(i, &price)| Candle {
+        open_time: i as i64 * HOUR,
+        open: price,
+        high: price + 1.0,
+        low: price - 1.0,
+        close: price,
+        volume: 1.0,
+        quote_volume: None,
+        taker_buy: None,
+    }).collect();
+    let mut inputs = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0];
+    let external_legs = |inputs: &[f64]| run_source("ctcstructure", inputs, &bars).lines.into_iter()
+        .filter(|line| line.color == 0xff9800ff)
+        .map(|line| (line.x1, line.y1, line.x2, line.y2)).collect::<Vec<_>>();
+    assert_eq!(external_legs(&inputs), [(7.0, 79.0, 9.0, 116.0), (9.0, 116.0, 11.0, 69.0)]);
+    assert_eq!(external_legs(&inputs[..9]), [
+        (3.0, 89.0, 5.0, 113.0),
+        (5.0, 113.0, 7.0, 79.0),
+        (7.0, 79.0, 9.0, 116.0),
+        (9.0, 116.0, 11.0, 69.0),
+    ], "saved settings without the new input use the default");
+    inputs[9] = 0.0;
+    assert!(external_legs(&inputs).is_empty());
 }
 
 #[test]
@@ -1341,7 +1400,7 @@ fn ctcstructure_reports_wick_body_and_close_beyond_as_separate_evidence() {
 #[test]
 fn ctcstructure_default_settings_stay_within_the_indicator_limits() {
     let d = describe(source("ctcstructure")).unwrap();
-    assert_eq!(d.inputs.len(), 9);
+    assert_eq!(d.inputs.len(), 10);
     assert!(!d.own_pane && !d.strategy);
     let out = run_source("ctcstructure", &[], &candles());
     assert!(out.table.is_some(), "the current condition stays visible with the default toggles");
