@@ -15,7 +15,7 @@ input tablePos = "Top right" from "Top right", "Top left", "Bottom right", "Bott
 // This detector is called once per independently sampled timeframe. In the
 // higher-timeframe calls, update is true only at a new timeframe boundary and
 // OHLC is the previous completed source candle.
-fn structure(o, h, l, c, update, enabled) {
+fn structure(o, h, l, c, update, enabled, drawTrendlines) {
   state sampleHigh = list()
   state sampleLow = list()
   state lastPivotHigh = na
@@ -24,12 +24,18 @@ fn structure(o, h, l, c, update, enabled) {
   state priorPivotLow = na
   state candidateHigh = na
   state candidateLow = na
+  state candidateHighBar = na
+  state candidateLowBar = na
   state highNeed = na
   state lowNeed = na
   state validHigh = na
   state validLow = na
+  state validHighBar = na
+  state validLowBar = na
   state internalHigh = na
   state internalLow = na
+  state internalHighBar = na
+  state internalLowBar = na
   state internalHighBroken = false
   state internalLowBroken = false
   state bias = 0
@@ -58,8 +64,10 @@ fn structure(o, h, l, c, update, enabled) {
         lowAmbiguous = true
       } else {
         validLow = candidateLow
+        validLowBar = candidateLowBar
         lowBroken = false
         candidateLow = na
+        candidateLowBar = na
         lowCount = 0
         lowAmbiguous = false
       }
@@ -71,8 +79,10 @@ fn structure(o, h, l, c, update, enabled) {
         highAmbiguous = true
       } else {
         validHigh = candidateHigh
+        validHighBar = candidateHighBar
         highBroken = false
         candidateHigh = na
+        candidateHighBar = na
         highCount = 0
         highAmbiguous = false
       }
@@ -98,6 +108,7 @@ fn structure(o, h, l, c, update, enabled) {
       }
       if isHigh {
         internalHigh = centerHigh
+        internalHighBar = bar - rightLen
         internalHighBroken = false
         priorPivotHigh = lastPivotHigh
         lastPivotHigh = centerHigh
@@ -106,7 +117,11 @@ fn structure(o, h, l, c, update, enabled) {
           highAmbiguous = true
           ambiguousWait = true
         }
-        candidateHigh = isna(candidateHigh) or swingMode == "Use fixed heuristic" and centerHigh > candidateHigh ? centerHigh : candidateHigh
+        replaceCandidateHigh = isna(candidateHigh) or swingMode == "Use fixed heuristic" and centerHigh > candidateHigh
+        candidateHigh = replaceCandidateHigh ? centerHigh : candidateHigh
+        if replaceCandidateHigh {
+          candidateHighBar = bar - rightLen
+        }
         lowNeed = lastPivotLow
         idmSide = 0
         idmLevel = lowNeed
@@ -124,6 +139,7 @@ fn structure(o, h, l, c, update, enabled) {
       }
       if isLow {
         internalLow = centerLow
+        internalLowBar = bar - rightLen
         internalLowBroken = false
         priorPivotLow = lastPivotLow
         lastPivotLow = centerLow
@@ -132,7 +148,11 @@ fn structure(o, h, l, c, update, enabled) {
           lowAmbiguous = true
           ambiguousWait = true
         }
-        candidateLow = isna(candidateLow) or swingMode == "Use fixed heuristic" and centerLow < candidateLow ? centerLow : candidateLow
+        replaceCandidateLow = isna(candidateLow) or swingMode == "Use fixed heuristic" and centerLow < candidateLow
+        candidateLow = replaceCandidateLow ? centerLow : candidateLow
+        if replaceCandidateLow {
+          candidateLowBar = bar - rightLen
+        }
         highNeed = lastPivotHigh
         idmSide = 1
         idmLevel = highNeed
@@ -157,8 +177,10 @@ fn structure(o, h, l, c, update, enabled) {
         lowAmbiguous = true
       } else {
         validLow = candidateLow
+        validLowBar = candidateLowBar
         lowBroken = false
         candidateLow = na
+        candidateLowBar = na
         lowCount = 0
         lowAmbiguous = false
       }
@@ -170,8 +192,10 @@ fn structure(o, h, l, c, update, enabled) {
         highAmbiguous = true
       } else {
         validHigh = candidateHigh
+        validHighBar = candidateHighBar
         highBroken = false
         candidateHigh = na
+        candidateHighBar = na
         highCount = 0
         highAmbiguous = false
       }
@@ -236,6 +260,23 @@ fn structure(o, h, l, c, update, enabled) {
     }
   }
 
+  if enabled and drawTrendlines and islast {
+    if not isna(validHighBar) and not isna(validLowBar) {
+      if validHighBar < validLowBar {
+        line(validHighBar, validHigh, validLowBar, validLow, color = #ff9800, width = 2)
+      } else {
+        line(validLowBar, validLow, validHighBar, validHigh, color = #ff9800, width = 2)
+      }
+    }
+    if not isna(internalHighBar) and not isna(internalLowBar) {
+      if internalHighBar < internalLowBar {
+        line(internalHighBar, internalHigh, internalLowBar, internalLow, color = #2962ff, width = 1.5, style = dotted)
+      } else {
+        line(internalLowBar, internalLow, internalHighBar, internalHigh, color = #2962ff, width = 1.5, style = dotted)
+      }
+    }
+  }
+
   biasText = bias == 1 ? "Bullish" : bias == -1 ? "Bearish" : "Not established"
   highText = not isna(validHigh) ? (highBroken ? "High (broken) " : "High ") + str(round(validHigh, 2)) : "WAIT valid high"
   lowText = not isna(validLow) ? (lowBroken ? "Low (broken) " : "Low ") + str(round(validLow, 2)) : "WAIT valid low"
@@ -249,7 +290,7 @@ fn structure(o, h, l, c, update, enabled) {
   return biasText, rangeText, statusText, idmText, validHigh, validLow, highBroken, lowBroken
 }
 
-chartBias, chartRange, chartStatus, chartIdm, chartValidHigh, chartValidLow, chartHighBroken, chartLowBroken = structure(open, high, low, close, not islast, true)
+chartBias, chartRange, chartStatus, chartIdm, chartValidHigh, chartValidLow, chartHighBroken, chartLowBroken = structure(open, high, low, close, not islast, true, true)
 contextOpen = open(contextTf, 1)
 contextHigh = high(contextTf, 1)
 contextLow = low(contextTf, 1)
@@ -259,7 +300,7 @@ if contextTf == "4h" { contextMs = 14400000 }
 if contextTf == "1D" { contextMs = 86400000 }
 contextKey = contextTf == "1W" ? floor((time - 345600000) / contextMs) : floor(time / contextMs)
 contextReady = contextMs > interval
-contextBias, contextRange, contextStatus, contextIdm, contextValidHigh, contextValidLow, contextHighBroken, contextLowBroken = structure(contextOpen, contextHigh, contextLow, contextClose, changed(contextKey) and not islast, showContext and contextReady)
+contextBias, contextRange, contextStatus, contextIdm, contextValidHigh, contextValidLow, contextHighBroken, contextLowBroken = structure(contextOpen, contextHigh, contextLow, contextClose, changed(contextKey) and not islast, showContext and contextReady, false)
 setupOpen = open(setupTf, 1)
 setupHigh = high(setupTf, 1)
 setupLow = low(setupTf, 1)
@@ -268,7 +309,7 @@ setupMs = 86400000
 if setupTf == "1h" { setupMs = 3600000 }
 if setupTf == "4h" { setupMs = 14400000 }
 setupReady = setupMs > interval
-setupBias, setupRange, setupStatus, setupIdm, setupValidHigh, setupValidLow, setupHighBroken, setupLowBroken = structure(setupOpen, setupHigh, setupLow, setupClose, changed(floor(time / setupMs)) and not islast, showSetup and setupReady)
+setupBias, setupRange, setupStatus, setupIdm, setupValidHigh, setupValidLow, setupHighBroken, setupLowBroken = structure(setupOpen, setupHigh, setupLow, setupClose, changed(floor(time / setupMs)) and not islast, showSetup and setupReady, false)
 
 table(tablePos)
 if islast {

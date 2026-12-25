@@ -1256,6 +1256,10 @@ fn ctcstructure_waits_on_ambiguous_swings_until_the_heuristic_is_selected() {
     let heuristic = run_source_with("ctcstructure", &inputs, &bars);
     let heuristic_text = heuristic.table.unwrap().cells.into_iter().map(|cell| cell.text).collect::<Vec<_>>().join(" ");
     assert!(heuristic_text.contains("High (broken) 113"), "the fixed heuristic chooses the highest confirmed candidate: {heuristic_text}");
+    let trendlines: Vec<_> = heuristic.lines.iter().filter(|line| line.x1 != line.x2 && line.y1 != line.y2).collect();
+    assert_eq!(trendlines.len(), 2, "draw one external and one internal swing trendline: {:?}", heuristic.lines);
+    assert!(trendlines.iter().all(|line| line.x1 == 5.0 && line.y1 == 113.0 && line.x2 == 7.0 && line.y2 == 79.0), "both lines use the pivot bars, not the current bar: {trendlines:?}");
+    assert_ne!(trendlines[0].style, trendlines[1].style, "the internal dotted line is visually distinct from the external line");
 }
 
 #[test]
