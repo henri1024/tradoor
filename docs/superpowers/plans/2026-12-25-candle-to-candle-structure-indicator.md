@@ -142,4 +142,3 @@
 - **Completeness:** Each implementation step names the file and behavior to change. The showcase preview uses the concrete `5m` timeframe accepted by the existing showcase map.
 - **Type consistency:** Frost source remains the consumer-facing artifact. Rust tests resolve it by the `ctcstructure` name through `source(name)` and execute it through existing `run_source` helpers.
 - **Review focus:** Each of the five high-risk cases in the Review Focus section has a named test in Tasks 1–3.
-

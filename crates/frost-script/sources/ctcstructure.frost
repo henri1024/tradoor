@@ -66,6 +66,7 @@ fn structure(o, h, l, c, update, enabled, drawTrendlines) {
   state highAmbiguous = false
   state lowAmbiguous = false
   state eventText = ""
+  state externalEvent = ""
   state idmSide = 0
   state idmLevel = na
   state idmTaken = false
@@ -74,6 +75,7 @@ fn structure(o, h, l, c, update, enabled, drawTrendlines) {
   if enabled and update {
     ambiguousWait = highAmbiguous or lowAmbiguous
     eventText = ""
+    externalEvent = ""
     // Resolve a waiting candidate against the levels known before this bar's
     // newly confirmed pivot can start a different pullback.
     if not isna(candidateLow) and not isna(highNeed) and c > highNeed {
@@ -152,14 +154,17 @@ fn structure(o, h, l, c, update, enabled, drawTrendlines) {
           highAmbiguous = true
           ambiguousWait = true
         }
-        replaceCandidateHigh = isna(candidateHigh) or swingMode == "Use fixed heuristic" and centerHigh > candidateHigh
-        candidateHigh = replaceCandidateHigh ? centerHigh : candidateHigh
+        replaceCandidateHigh = isna(candidateHigh) or swingMode == "Use fixed heuristic" and (centerHigh > candidateHigh or (isna(lowNeed) and not isna(lastPivotLow)))
         if replaceCandidateHigh {
+          candidateHigh = centerHigh
           candidateHighBar = bar - rightLen
+          lowNeed = lastPivotLow
+        } else if highAmbiguous {
+          // In WAIT mode the latest reference can end the disputed sequence.
+          lowNeed = lastPivotLow
         }
-        lowNeed = lastPivotLow
         idmSide = 0
-        idmLevel = lowNeed
+        idmLevel = lastPivotLow
         idmTaken = false
         if not isna(priorPivotHigh) and not isna(lastPivotLow) and not isna(priorPivotLow) {
           if lastPivotHigh > priorPivotHigh and lastPivotLow > priorPivotLow {
@@ -180,14 +185,16 @@ fn structure(o, h, l, c, update, enabled, drawTrendlines) {
           lowAmbiguous = true
           ambiguousWait = true
         }
-        replaceCandidateLow = isna(candidateLow) or swingMode == "Use fixed heuristic" and centerLow < candidateLow
-        candidateLow = replaceCandidateLow ? centerLow : candidateLow
+        replaceCandidateLow = isna(candidateLow) or swingMode == "Use fixed heuristic" and (centerLow < candidateLow or (isna(highNeed) and not isna(lastPivotHigh)))
         if replaceCandidateLow {
+          candidateLow = centerLow
           candidateLowBar = bar - rightLen
+          highNeed = lastPivotHigh
+        } else if lowAmbiguous {
+          highNeed = lastPivotHigh
         }
-        highNeed = lastPivotHigh
         idmSide = 1
-        idmLevel = highNeed
+        idmLevel = lastPivotHigh
         idmTaken = false
         if not isna(lastPivotHigh) and not isna(priorPivotHigh) and not isna(priorPivotLow) {
           if lastPivotHigh > priorPivotHigh and lastPivotLow > priorPivotLow {
@@ -257,9 +264,11 @@ fn structure(o, h, l, c, update, enabled, drawTrendlines) {
         eventText = "Internal wick sweep low"
       }
     }
-    if not ambiguousWait and not isna(validHigh) and not highBroken and h > validHigh {
-      if c > validHigh {
-        eventText = bias == 1 ? (o <= validHigh ? "External BOS up · body + close" : "External BOS up · close beyond") : bias == -1 ? (o <= validHigh ? "External major CHOCH up · body + close" : "External major CHOCH up · close beyond") : "External break up · bias not established"
+    // A disputed candidate cannot invalidate an observation at a validated boundary.
+    closeAboveExternal = not isna(validHigh) and not highBroken and c > validHigh
+    if not isna(validHigh) and not highBroken and h > validHigh {
+      if closeAboveExternal {
+        externalEvent = bias == 1 ? (o <= validHigh ? "External BOS up · body + close" : "External BOS up · close beyond") : bias == -1 ? (o <= validHigh ? "External major CHOCH up · body + close" : "External major CHOCH up · close beyond") : "External break up · bias not established"
         if bias == -1 and chochMode == "Switch bias on confirmed CHOCH" {
           bias = 1
           possibleShift = false
@@ -268,14 +277,14 @@ fn structure(o, h, l, c, update, enabled, drawTrendlines) {
         }
         highBroken = true
       } else if max(o, c) > validHigh {
-        eventText = "Body crossed high · close back inside"
+        externalEvent = "Body crossed high · close back inside"
       } else {
-        eventText = "Wick sweep of high"
+        externalEvent = "Wick sweep of high"
       }
     }
-    if not ambiguousWait and not isna(validLow) and not lowBroken and l < validLow {
+    if not closeAboveExternal and not isna(validLow) and not lowBroken and l < validLow {
       if c < validLow {
-        eventText = bias == -1 ? (o >= validLow ? "External BOS down · body + close" : "External BOS down · close beyond") : bias == 1 ? (o >= validLow ? "External major CHOCH down · body + close" : "External major CHOCH down · close beyond") : "External break down · bias not established"
+        externalEvent = bias == -1 ? (o >= validLow ? "External BOS down · body + close" : "External BOS down · close beyond") : bias == 1 ? (o >= validLow ? "External major CHOCH down · body + close" : "External major CHOCH down · close beyond") : "External break down · bias not established"
         if bias == 1 and chochMode == "Switch bias on confirmed CHOCH" {
           bias = -1
           possibleShift = false
@@ -284,9 +293,9 @@ fn structure(o, h, l, c, update, enabled, drawTrendlines) {
         }
         lowBroken = true
       } else if min(o, c) < validLow {
-        eventText = "Body crossed low · close back inside"
+        externalEvent = "Body crossed low · close back inside"
       } else {
-        eventText = "Wick sweep of low"
+        externalEvent = "Wick sweep of low"
       }
     }
     if idmSide == 1 and not isna(idmLevel) and h > idmLevel {
@@ -306,11 +315,20 @@ fn structure(o, h, l, c, update, enabled, drawTrendlines) {
   rangeText = not isna(validHigh) and not isna(validLow) ? highText + " · " + lowText : not isna(validHigh) ? highText + " · WAIT valid low" : not isna(validLow) ? "WAIT valid high · " + lowText : "WAIT · valid range incomplete"
   rangeText = candidateText == "" ? rangeText : rangeText + " · " + candidateText
   statusText = sampleHigh.size() < window ? "WAIT · building reference structure" : highAmbiguous or lowAmbiguous ? "WAIT · swing role ambiguous" : possibleShift ? "Possible shift · awaiting new structure" : eventText != "" ? eventText : biasText
+  if externalEvent != "" {
+    statusText = externalEvent
+    if possibleShift {
+      statusText = statusText + " · Possible shift · awaiting new structure"
+    }
+    if highAmbiguous or lowAmbiguous or eventText == "WAIT · swing role ambiguous" {
+      statusText = statusText + " · WAIT · swing role ambiguous"
+    }
+  }
   idmText = isna(idmLevel) ? "IDM proxy not formed" : idmTaken ? "IDM proxy taken · look for POI" : "IDM proxy waiting · " + str(round(idmLevel, 2))
   return biasText, rangeText, statusText, idmText, validHigh, validLow, highBroken, lowBroken
 }
 
-chartBias, chartRange, chartStatus, chartIdm, chartValidHigh, chartValidLow, chartHighBroken, chartLowBroken = structure(open, high, low, close, not islast, true, true)
+chartBias, chartRange, chartStatus, chartIdm, chartValidHigh, chartValidLow, chartHighBroken, chartLowBroken = structure(open, high, low, close, isconfirmed, true, true)
 contextOpen = open(contextTf, 1)
 contextHigh = high(contextTf, 1)
 contextLow = low(contextTf, 1)
@@ -320,7 +338,7 @@ if contextTf == "4h" { contextMs = 14400000 }
 if contextTf == "1D" { contextMs = 86400000 }
 contextKey = contextTf == "1W" ? floor((time - 345600000) / contextMs) : floor(time / contextMs)
 contextReady = contextMs > interval
-contextBias, contextRange, contextStatus, contextIdm, contextValidHigh, contextValidLow, contextHighBroken, contextLowBroken = structure(contextOpen, contextHigh, contextLow, contextClose, changed(contextKey) and not islast, showContext and contextReady, false)
+contextBias, contextRange, contextStatus, contextIdm, contextValidHigh, contextValidLow, contextHighBroken, contextLowBroken = structure(contextOpen, contextHigh, contextLow, contextClose, changed(contextKey), showContext and contextReady, false)
 setupOpen = open(setupTf, 1)
 setupHigh = high(setupTf, 1)
 setupLow = low(setupTf, 1)
@@ -329,7 +347,7 @@ setupMs = 86400000
 if setupTf == "1h" { setupMs = 3600000 }
 if setupTf == "4h" { setupMs = 14400000 }
 setupReady = setupMs > interval
-setupBias, setupRange, setupStatus, setupIdm, setupValidHigh, setupValidLow, setupHighBroken, setupLowBroken = structure(setupOpen, setupHigh, setupLow, setupClose, changed(floor(time / setupMs)) and not islast, showSetup and setupReady, false)
+setupBias, setupRange, setupStatus, setupIdm, setupValidHigh, setupValidLow, setupHighBroken, setupLowBroken = structure(setupOpen, setupHigh, setupLow, setupClose, changed(floor(time / setupMs)), showSetup and setupReady, false)
 
 table(tablePos)
 if islast {

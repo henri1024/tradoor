@@ -619,6 +619,7 @@ enum Flow {
 
 struct Machine<'a> {
     bars: &'a Bars<'a>,
+    last_forming: bool,
     n: usize,
     i: usize,
     decimals: u8,
@@ -770,18 +771,19 @@ pub fn interval_of(bars: &Bars) -> f64 {
 }
 
 /// Run, ending with an error past `limit` steps (at most `MAX_STEPS`).
-pub fn run(p: &Program, bars: &Bars, decimals: u8, limit: u64) -> Result<Output, Error> {
-    run_with(p, bars, decimals, None, limit).map(|(out, _)| out)
+pub fn run(p: &Program, bars: &Bars, decimals: u8, limit: u64, last_forming: bool) -> Result<Output, Error> {
+    run_with(p, bars, decimals, None, limit, last_forming).map(|(out, _)| out)
 }
 
 /// Run as a strategy: its orders filled by `broker` as the bars go by.
-pub fn run_with<'a>(p: &Program, bars: &'a Bars<'a>, decimals: u8, broker: Option<Broker<'a>>, limit: u64) -> Result<(Output, Option<Report>), Error> {
+pub fn run_with<'a>(p: &Program, bars: &'a Bars<'a>, decimals: u8, broker: Option<Broker<'a>>, limit: u64, last_forming: bool) -> Result<(Output, Option<Report>), Error> {
     let limit = limit.min(MAX_STEPS);
     let n = bars.len();
     let interval = interval_of(bars);
     let empty: Rc<str> = Rc::from("");
     let mut m = Machine {
         bars,
+        last_forming,
         n,
         i: 0,
         decimals,
@@ -1285,6 +1287,7 @@ impl Machine<'_> {
             Series::MonthOfYear => f64::from(civil(t()).month0 + 1),
             Series::IsFirst => flag(i == 0),
             Series::IsLast => flag(i + 1 == self.n),
+            Series::IsConfirmed => flag(!self.last_forming || i + 1 < self.n),
             Series::LastBar => self.n as f64 - 1.0,
             Series::RightEdge => RIGHT_EDGE,
             Series::Interval => self.interval,

@@ -272,7 +272,7 @@ fn run(s: &Script, tf: ChartTimeframe, bars: &[Candle], others: &[(String, Colum
     let buy = col(|c| c.taker_buy.unwrap_or(-1.0));
     let theirs: Vec<tradoor_frost_script::Other> = others.iter().map(|(market, [open, high, low, close, volume, buy])| tradoor_frost_script::Other { market, open, high, low, close, volume, buy }).collect();
     let given = tradoor_frost_script::Bars { time: &time, open: &open, high: &high, low: &low, close: &close, volume: &volume, buy: &buy, others: &theirs };
-    let out = tradoor_frost_script::run(&s.source, &s.inputs, &given, chart.precision().min(12) as u8).map_err(|e| anyhow!("{e}"))?;
+    let out = tradoor_frost_script::run_chart(&s.source, &s.inputs, &given, chart.precision().min(12) as u8, live).map_err(|e| anyhow!("{e}"))?;
     if !out.wanted.is_empty() {
         return Ok(Ran::Wants(out.wanted.iter().map(|w| w.to_string()).collect::<BTreeSet<_>>().into_iter().collect()));
     }

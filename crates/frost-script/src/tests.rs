@@ -101,7 +101,7 @@ fn run_source(name: &str, inputs: &[f64], c: &[Candle]) -> Output {
 fn run_source_with(name: &str, inputs: &[f64], c: &[Candle]) -> Output {
     let k = columns(c);
     let bars = Bars { time: &k.time, open: &k.open, high: &k.high, low: &k.low, close: &k.close, volume: &k.volume, buy: &[], others: &[] };
-    run(source(name), inputs, &bars, 2).unwrap_or_else(|e| panic!("{name}: {e}"))
+    run_chart(source(name), inputs, &bars, 2, true).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 fn line<'a>(out: &'a Output, title: &str) -> &'a [f64] {
@@ -1266,6 +1266,36 @@ fn ctcstructure_waits_on_ambiguous_swings_until_the_heuristic_is_selected() {
     assert_eq!(trendlines.len(), 2, "draw one external and one internal swing trendline: {:?}", heuristic.lines);
     assert!(trendlines.iter().all(|line| line.x1 == 5.0 && line.y1 == 113.0 && line.x2 == 7.0 && line.y2 == 79.0), "both lines use the pivot bars, not the current bar: {trendlines:?}");
     assert_ne!(trendlines[0].style, trendlines[1].style, "the internal dotted line is visually distinct from the external line");
+}
+
+#[test]
+fn ctcstructure_marks_a_valid_level_broken_even_during_candidate_ambiguity() {
+    let prices = [100.0, 110.0, 100.0, 90.0, 100.0, 112.0, 100.0, 85.0, 100.0, 101.0];
+    let bars: Vec<Candle> = prices.iter().enumerate().map(|(i, &price)| Candle {
+        open_time: i as i64 * HOUR, open: price, high: price + 1.0, low: price - 1.0,
+        close: price, volume: 1.0, quote_volume: None, taker_buy: None,
+    }).collect();
+    let inputs = [1.0, 1.0];
+    let before = run_source_with("ctcstructure", &inputs, &bars[..8]);
+    assert!(before.labels.iter().any(|l| l.text == "External valid low" && l.y == 89.0));
+    let closed = run_source("ctcstructure", &inputs, &bars[..8]);
+    assert!(closed.labels.iter().any(|l| l.text == "Broken external low" && l.y == 89.0), "the final candle counts when it is closed");
+    let after = run_source_with("ctcstructure", &inputs, &bars);
+    assert!(after.labels.iter().any(|l| l.text == "Broken external low" && l.y == 89.0), "{:?}", after.labels);
+}
+
+#[test]
+fn ctcstructure_keeps_the_opposing_level_with_the_retained_candidate() {
+    let prices = [100.0, 90.0, 100.0, 120.0, 110.0, 100.0, 110.0, 105.0, 98.0, 87.0, 100.0];
+    let bars: Vec<Candle> = prices.iter().enumerate().map(|(i, &price)| Candle {
+        open_time: i as i64 * HOUR, open: price, high: price + 1.0, low: price - 1.0,
+        close: price, volume: 1.0, quote_volume: None, taker_buy: None,
+    }).collect();
+    let inputs = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let before = run_source_with("ctcstructure", &inputs, &bars[..10]);
+    assert!(before.labels.iter().all(|l| l.text != "External valid high"), "{:?}", before.labels);
+    let after = run_source_with("ctcstructure", &inputs, &bars);
+    assert!(after.labels.iter().any(|l| l.text == "External valid high" && l.y == 121.0));
 }
 
 #[test]
