@@ -1,4 +1,4 @@
 {
   "skip": ["ema200"],
-  "timeframes": { "sessions": "15m", "vwap": "15m", "moon": "1d", "ichimoku": "4h", "swingmap": "4h", "fvg": "4h" }
+  "timeframes": { "sessions": "15m", "vwap": "15m", "moon": "1d", "ichimoku": "4h", "swingmap": "4h", "fvg": "4h", "ctcstructure": "5m" }
 }

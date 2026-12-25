@@ -44,7 +44,7 @@
 //! `TRADE` a trade (see `trade`), the equity a bar, and the bars decided as stopped.
 use std::cell::RefCell;
 
-use tradoor_frost_script::{backtest, describe, run, Bars, Other, Error, Exit, Funding, Inner, InputKind, Output, PlotKind, PlotStyle, Report, Settings, Size, Trade};
+use tradoor_frost_script::{backtest, describe, run_chart, Bars, Other, Error, Exit, Funding, Inner, InputKind, Output, PlotKind, PlotStyle, Report, Settings, Size, Trade};
 use tradoor_core::studies::DRAWING_KINDS;
 
 #[derive(Default)]
@@ -244,6 +244,7 @@ const COLUMNS: usize = 7;
 /// time, open, high, low, close, volume and what market buyers took (below 0
 /// where the exchange does not say); `decimals` is how many a price of the
 /// market is written with. 1 when it ran, 0 when it says why not.
+/// `last_forming` is 1 when the last chart candle is still forming.
 ///
 /// `names` are the other markets the script reads, a line each, as it names
 /// them; `others` their bars at the chart's times, six columns a market (open,
@@ -253,7 +254,7 @@ const COLUMNS: usize = 7;
 /// The pointers are the page's allocations, of the lengths given.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn fx_run(src: *const u8, src_len: usize, inputs: *const f64, inputs_len: usize, bars: *const f64, n: usize, decimals: u32, names: *const u8, names_len: usize, others: *const f64) -> u32 {
+pub unsafe extern "C" fn fx_run(src: *const u8, src_len: usize, inputs: *const f64, inputs_len: usize, bars: *const f64, n: usize, decimals: u32, names: *const u8, names_len: usize, others: *const f64, last_forming: u32) -> u32 {
     let (src, inputs, all, names) = unsafe { (text(src, src_len), numbers(inputs, inputs_len), numbers(bars, n.saturating_mul(COLUMNS)), text(names, names_len)) };
     let names: Vec<&str> = names.split('\n').filter(|m| !m.is_empty()).collect();
     let theirs = unsafe { numbers(others, n.saturating_mul(6).saturating_mul(names.len())) };
@@ -261,7 +262,7 @@ pub unsafe extern "C" fn fx_run(src: *const u8, src_len: usize, inputs: *const f
     let their = |m: usize, k: usize| theirs.get((m * 6 + k) * n..(m * 6 + k + 1) * n).unwrap_or(&[]);
     let others: Vec<Other> = names.iter().enumerate().map(|(m, market)| Other { market, open: their(m, 0), high: their(m, 1), low: their(m, 2), close: their(m, 3), volume: their(m, 4), buy: their(m, 5) }).collect();
     let bars = Bars { time: column(0), open: column(1), high: column(2), low: column(3), close: column(4), volume: column(5), buy: column(6), others: &others };
-    let (text, values, ok) = match run(src, inputs, &bars, decimals.min(12) as u8) {
+    let (text, values, ok) = match run_chart(src, inputs, &bars, decimals.min(12) as u8, last_forming != 0) {
         Ok(out) => {
             let (t, values) = drawing(&out, n);
             (t, values, 1)

@@ -65,6 +65,7 @@ fn source(name: &str) -> &'static str {
         "vwap" => include_str!("../sources/vwap.frost"),
         "supertrend" => include_str!("../sources/supertrend.frost"),
         "swingmap" => include_str!("../sources/swingmap.frost"),
+        "ctcstructure" => include_str!("../sources/ctcstructure.frost"),
         "keylevels" => include_str!("../sources/keylevels.frost"),
         "ribbon" => include_str!("../sources/ribbon.frost"),
         "ema200" => include_str!("../sources/ema200.frost"),
@@ -95,6 +96,12 @@ fn run_source(name: &str, inputs: &[f64], c: &[Candle]) -> Output {
     let k = columns(c);
     let bars = Bars { time: &k.time, open: &k.open, high: &k.high, low: &k.low, close: &k.close, volume: &k.volume, buy: &[], others: &[] };
     run(source(name), inputs, &bars, 2).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+fn run_source_with(name: &str, inputs: &[f64], c: &[Candle]) -> Output {
+    let k = columns(c);
+    let bars = Bars { time: &k.time, open: &k.open, high: &k.high, low: &k.low, close: &k.close, volume: &k.volume, buy: &[], others: &[] };
+    run_chart(source(name), inputs, &bars, 2, true).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 fn line<'a>(out: &'a Output, title: &str) -> &'a [f64] {
@@ -1120,4 +1127,313 @@ fn profile_is_the_charts_own_volume_profile() {
     fails("x = profile(100, 0)", 1, "rows is from 1 to 500");
     fails("if close > open {\n  x = profile(100, 24)\n}", 2, "runs on every bar");
     fails("a, b = profile(100, 24)", 1, "three names");
+}
+
+#[test]
+fn ctcstructure_is_an_overlay_and_waits_for_confirmed_swings() {
+    let short = vec![
+        Candle { open_time: 0, open: 100.0, high: 101.0, low: 99.0, close: 100.0, volume: 1.0, quote_volume: None, taker_buy: None },
+        Candle { open_time: HOUR, open: 100.0, high: 102.0, low: 98.0, close: 99.0, volume: 1.0, quote_volume: None, taker_buy: None },
+    ];
+    let d = describe(source("ctcstructure")).unwrap();
+    assert!(!d.own_pane);
+    assert!(!d.strategy);
+    let out = run_source("ctcstructure", &[], &short);
+    let table = out.table.expect("condition table");
+    assert!(table.cells.iter().any(|cell| cell.text.contains("building")), "{table:?}");
+    assert!(out.alerts.is_empty());
+}
+
+#[test]
+fn ctcstructure_keeps_context_and_setup_timeframes_separate_and_ignores_the_live_bar() {
+    let start = 1_700_006_400_000i64;
+    let bars: Vec<Candle> = (0..600).map(|i| {
+        let x = i as f64;
+        let close = 100.0 + x * 0.015 + (x / 3.5).sin() * 2.0;
+        let open = 100.0 + (x - 1.0).max(0.0) * 0.015 + ((x - 1.0) / 3.5).sin() * 2.0;
+        Candle { open_time: start + i * 300_000, open, high: open.max(close) + 0.35, low: open.min(close) - 0.35, close, volume: 1.0, quote_volume: None, taker_buy: None }
+    }).collect();
+    let inputs = [2.0, 2.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+    let out = run_source_with("ctcstructure", &inputs, &bars);
+    let table = out.table.as_ref().expect("condition table");
+    let texts: Vec<&str> = table.cells.iter().map(|cell| cell.text.as_str()).collect();
+    assert!(texts.iter().any(|s| s.contains("Context · 4h")), "{texts:?}");
+    assert!(texts.iter().any(|s| s.contains("IDM/setup · 1h")), "{texts:?}");
+    assert!(texts.iter().any(|s| s.contains("IDM proxy")), "{texts:?}");
+    let context_only = run_source_with("ctcstructure", &[2.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], &bars);
+    let context_cells = context_only.table.unwrap().cells;
+    assert!(context_cells.iter().any(|cell| cell.text.contains("Context · 4h")));
+    assert!(context_cells.iter().any(|cell| cell.text == "OFF"), "the setup layer remains independently off");
+    let setup_only = run_source_with("ctcstructure", &[2.0, 2.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], &bars);
+    let setup_cells = setup_only.table.unwrap().cells;
+    assert!(setup_cells.iter().any(|cell| cell.text.contains("IDM/setup · 1h")));
+    assert!(setup_cells.iter().any(|cell| cell.text == "OFF"), "the context layer remains independently off");
+    let mut changed_last = bars.clone();
+    let last = changed_last.last_mut().unwrap();
+    last.open = 500.0;
+    last.high = 900.0;
+    last.low = 450.0;
+    last.close = 800.0;
+    let replay = run_source_with("ctcstructure", &inputs, &changed_last);
+    assert_eq!(replay.table, out.table, "the still-forming final chart candle cannot confirm structure");
+}
+
+#[test]
+fn ctcstructure_suppresses_a_setup_timeframe_that_is_not_higher_than_the_chart() {
+    let bars: Vec<Candle> = (0..30).map(|i| {
+        let close = 100.0 + i as f64;
+        Candle { open_time: 1_700_006_400_000 + i * 14_400_000, open: close, high: close + 1.0, low: close - 1.0, close, volume: 1.0, quote_volume: None, taker_buy: None }
+    }).collect();
+    let inputs = [2.0, 2.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+    let table = run_source_with("ctcstructure", &inputs, &bars).table.unwrap();
+    assert!(table.cells.iter().any(|cell| cell.text == "Choose a timeframe above chart"), "{table:?}");
+    assert!(!table.cells.iter().any(|cell| cell.text.contains("IDM proxy taken")), "an invalid lower-timeframe selection cannot show a setup state");
+}
+
+#[test]
+fn ctcstructure_waits_for_the_opposing_swing_take_before_showing_a_valid_range() {
+    let prices = [100.0, 110.0, 100.0, 90.0, 100.0, 112.0, 100.0, 80.0, 90.0, 115.0, 95.0];
+    let bars: Vec<Candle> = prices.iter().enumerate().map(|(i, close)| Candle {
+        open_time: i as i64 * HOUR,
+        open: *close,
+        high: *close + 1.0,
+        low: *close - 1.0,
+        close: *close,
+        volume: 1.0,
+        quote_volume: None,
+        taker_buy: None,
+    }).collect();
+    let inputs = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let out = run_source_with("ctcstructure", &inputs, &bars);
+    let cells = &out.table.unwrap().cells;
+    let range = cells.iter().find(|cell| cell.text.starts_with("Bullish") || cell.text.starts_with("Bearish") || cell.text.starts_with("Not established")).unwrap();
+    assert!(range.text.contains("High") && range.text.contains("Low"), "a valid range needs both confirmed levels: {}; table {cells:?}", range.text);
+    assert!(cells.iter().any(|cell| cell.text.contains("External break up") && cell.text.contains("bias not established")), "a close through a valid level without an established trend is not called BOS/CHOCH: {cells:?}");
+}
+
+#[test]
+fn ctcstructure_does_not_show_a_stale_candidate_low_as_current_when_swings_are_ambiguous() {
+    let prices = [100.0, 110.0, 100.0, 90.0, 100.0, 106.0, 100.0, 92.0, 100.0, 99.0, 98.0];
+    let bars: Vec<Candle> = prices.iter().enumerate().map(|(i, close)| Candle {
+        open_time: i as i64 * HOUR,
+        open: *close,
+        high: *close + 1.0,
+        low: *close - 1.0,
+        close: *close,
+        volume: 1.0,
+        quote_volume: None,
+        taker_buy: None,
+    }).collect();
+    let out = run_source_with("ctcstructure", &[1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], &bars);
+    let cells = out.table.unwrap().cells;
+    let condition = cells.iter().find(|cell| cell.col == 1 && cell.row == 2).unwrap();
+    let range = cells.iter().find(|cell| cell.col == 1 && cell.row == 1).unwrap();
+    assert_eq!(condition.text, "WAIT · swing role ambiguous");
+    assert!(range.text.contains("Candidate low role ambiguous"), "the table names the role uncertainty: {}", range.text);
+    assert!(!range.text.contains("Candidate low 89"), "do not keep presenting the first low as current: {}", range.text);
+    assert!(range.text.contains("Candidate high role ambiguous"), "high candidates get the same conservative treatment: {}", range.text);
+    assert!(!range.text.contains("Candidate high 111"), "do not keep presenting the first high as current: {}", range.text);
+}
+
+#[test]
+fn ctcstructure_waits_on_ambiguous_swings_until_the_heuristic_is_selected() {
+    let prices = [100.0, 110.0, 100.0, 90.0, 100.0, 112.0, 100.0, 80.0, 90.0, 115.0, 95.0];
+    let bars: Vec<Candle> = prices.iter().enumerate().map(|(i, close)| Candle {
+        open_time: i as i64 * HOUR,
+        open: *close,
+        high: *close + 1.0,
+        low: *close - 1.0,
+        close: *close,
+        volume: 1.0,
+        quote_volume: None,
+        taker_buy: None,
+    }).collect();
+    let mut inputs = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let wait = run_source_with("ctcstructure", &inputs, &bars[..8]);
+    let wait_text = wait.table.unwrap().cells.into_iter().map(|cell| cell.text).collect::<Vec<_>>().join(" ");
+    assert!(wait_text.contains("swing role ambiguous"), "{wait_text}");
+    let recovered = run_source_with("ctcstructure", &inputs, &bars).table.unwrap();
+    let range = &recovered.cells.iter().find(|cell| cell.col == 1 && cell.row == 1).unwrap().text;
+    assert!(range.contains("Low 79") && range.contains("WAIT valid high"), "an expired ambiguity must not promote the disputed high or block later validation: {range}");
+    assert!(!range.contains("role ambiguous"), "ambiguity clears when the disputed move ends: {range}");
+    inputs[6] = 1.0;
+    let mut one_leg = inputs.to_vec();
+    one_leg.push(1.0);
+    let heuristic = run_source_with("ctcstructure", &one_leg, &bars);
+    let heuristic_text = heuristic.table.unwrap().cells.into_iter().map(|cell| cell.text).collect::<Vec<_>>().join(" ");
+    assert!(heuristic_text.contains("High (broken) 113"), "the fixed heuristic chooses the highest confirmed candidate: {heuristic_text}");
+    let trendlines: Vec<_> = heuristic.lines.iter().filter(|line| line.x1 != line.x2 && line.y1 != line.y2).collect();
+    assert_eq!(trendlines.len(), 2, "draw one external and one internal swing trendline: {:?}", heuristic.lines);
+    assert!(trendlines.iter().all(|line| line.x1 == 5.0 && line.y1 == 113.0 && line.x2 == 7.0 && line.y2 == 79.0), "both lines use the pivot bars, not the current bar: {trendlines:?}");
+    assert_ne!(trendlines[0].style, trendlines[1].style, "the internal dotted line is visually distinct from the external line");
+}
+
+#[test]
+fn ctcstructure_marks_a_valid_level_broken_even_during_candidate_ambiguity() {
+    let prices = [100.0, 110.0, 100.0, 90.0, 100.0, 112.0, 100.0, 85.0, 100.0, 101.0];
+    let bars: Vec<Candle> = prices.iter().enumerate().map(|(i, &price)| Candle {
+        open_time: i as i64 * HOUR, open: price, high: price + 1.0, low: price - 1.0,
+        close: price, volume: 1.0, quote_volume: None, taker_buy: None,
+    }).collect();
+    let inputs = [1.0, 1.0];
+    let before = run_source_with("ctcstructure", &inputs, &bars[..8]);
+    assert!(before.labels.iter().any(|l| l.text == "External valid low" && l.y == 89.0));
+    let closed = run_source("ctcstructure", &inputs, &bars[..8]);
+    assert!(closed.labels.iter().any(|l| l.text == "Broken external low" && l.y == 89.0), "the final candle counts when it is closed");
+    let after = run_source_with("ctcstructure", &inputs, &bars);
+    assert!(after.labels.iter().any(|l| l.text == "Broken external low" && l.y == 89.0), "{:?}", after.labels);
+}
+
+#[test]
+fn ctcstructure_keeps_the_opposing_level_with_the_retained_candidate() {
+    let prices = [100.0, 90.0, 100.0, 120.0, 110.0, 100.0, 110.0, 105.0, 98.0, 87.0, 100.0];
+    let bars: Vec<Candle> = prices.iter().enumerate().map(|(i, &price)| Candle {
+        open_time: i as i64 * HOUR, open: price, high: price + 1.0, low: price - 1.0,
+        close: price, volume: 1.0, quote_volume: None, taker_buy: None,
+    }).collect();
+    let inputs = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let before = run_source_with("ctcstructure", &inputs, &bars[..10]);
+    assert!(before.labels.iter().all(|l| l.text != "External valid high"), "{:?}", before.labels);
+    let after = run_source_with("ctcstructure", &inputs, &bars);
+    assert!(after.labels.iter().any(|l| l.text == "External valid high" && l.y == 121.0));
+}
+
+#[test]
+fn ctcstructure_keeps_recent_internal_legs_with_asymmetric_pivot_settings() {
+    let prices = [100.0, 110.0, 105.0, 100.0, 90.0, 95.0, 94.0, 96.0, 110.0, 105.0, 100.0, 88.0, 95.0, 100.0, 99.0];
+    let bars: Vec<Candle> = prices.iter().enumerate().map(|(i, &price)| Candle {
+        open_time: i as i64 * HOUR,
+        open: price,
+        high: price + 1.0,
+        low: price - 1.0,
+        close: price,
+        volume: 1.0,
+        quote_volume: None,
+        taker_buy: None,
+    }).collect();
+    let mut inputs = [1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0];
+    let internal_legs = |inputs: &[f64]| run_source("ctcstructure", inputs, &bars).lines.into_iter()
+        .filter(|line| line.style == 2)
+        .map(|line| (line.x1, line.y1, line.x2, line.y2)).collect::<Vec<_>>();
+    let full = internal_legs(&inputs);
+    assert_eq!(full, [(1.0, 111.0, 4.0, 89.0), (4.0, 89.0, 8.0, 111.0), (8.0, 111.0, 11.0, 87.0)]);
+    inputs[9] = 2.0;
+    assert_eq!(internal_legs(&inputs), full[1..]);
+    inputs[9] = 0.0;
+    assert!(internal_legs(&inputs).is_empty());
+}
+
+#[test]
+fn ctcstructure_keeps_recent_validated_external_ranges() {
+    let prices = [100.0, 110.0, 100.0, 90.0, 100.0, 112.0, 100.0, 80.0, 90.0, 115.0, 95.0, 70.0, 95.0, 120.0, 110.0];
+    let bars: Vec<Candle> = prices.iter().enumerate().map(|(i, &price)| Candle {
+        open_time: i as i64 * HOUR,
+        open: price,
+        high: price + 1.0,
+        low: price - 1.0,
+        close: price,
+        volume: 1.0,
+        quote_volume: None,
+        taker_buy: None,
+    }).collect();
+    let mut inputs = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0];
+    let external_legs = |inputs: &[f64]| run_source("ctcstructure", inputs, &bars).lines.into_iter()
+        .filter(|line| line.color == 0xff9800ff)
+        .map(|line| (line.x1, line.y1, line.x2, line.y2)).collect::<Vec<_>>();
+    assert_eq!(external_legs(&inputs), [(7.0, 79.0, 9.0, 116.0), (9.0, 116.0, 11.0, 69.0)]);
+    assert_eq!(external_legs(&inputs[..9]), [
+        (3.0, 89.0, 5.0, 113.0),
+        (5.0, 113.0, 7.0, 79.0),
+        (7.0, 79.0, 9.0, 116.0),
+        (9.0, 116.0, 11.0, 69.0),
+    ], "saved settings without the new input use the default");
+    inputs[9] = 0.0;
+    assert!(external_legs(&inputs).is_empty());
+}
+
+#[test]
+fn ctcstructure_choch_transition_is_possible_shift_by_default_and_can_switch_immediately() {
+    let prices = [100.0, 110.0, 100.0, 90.0, 100.0, 105.0, 95.0, 85.0, 90.0, 100.0, 90.0, 80.0, 85.0, 95.0, 85.0, 75.0, 80.0, 90.0, 80.0, 115.0, 110.0];
+    let bars: Vec<Candle> = prices.iter().enumerate().map(|(i, close)| Candle {
+        open_time: i as i64 * HOUR,
+        open: *close,
+        high: *close + 1.0,
+        low: *close - 1.0,
+        close: *close,
+        volume: 1.0,
+        quote_volume: None,
+        taker_buy: None,
+    }).collect();
+    let wait = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let switch = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0];
+    let wait_text = run_source_with("ctcstructure", &wait, &bars).table.unwrap().cells.into_iter().map(|cell| cell.text).collect::<Vec<_>>().join(" ");
+    let switch_text = run_source_with("ctcstructure", &switch, &bars).table.unwrap().cells.into_iter().map(|cell| cell.text).collect::<Vec<_>>().join(" ");
+    assert!(wait_text.contains("Bearish") && wait_text.contains("Possible shift"), "{wait_text}");
+    assert!(switch_text.contains("Bullish"), "{switch_text}");
+}
+
+#[test]
+fn ctcstructure_minor_choch_does_not_switch_the_external_bias() {
+    let prices = [100.0, 110.0, 100.0, 90.0, 100.0, 105.0, 95.0, 85.0, 90.0, 100.0, 90.0, 80.0, 85.0, 95.0, 85.0, 75.0, 80.0, 90.0, 80.0, 94.0, 95.0];
+    let bars: Vec<Candle> = prices.iter().enumerate().map(|(i, close)| Candle {
+        open_time: i as i64 * HOUR,
+        open: *close,
+        high: *close + 1.0,
+        low: *close - 1.0,
+        close: *close,
+        volume: 1.0,
+        quote_volume: None,
+        taker_buy: None,
+    }).collect();
+    for transition in [0.0, 1.0] {
+        let inputs = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, transition, 0.0];
+        let text = run_source_with("ctcstructure", &inputs, &bars).table.unwrap().cells.into_iter().map(|cell| cell.text).collect::<Vec<_>>().join(" ");
+        assert!(text.contains("Bearish"), "minor structure must not change external bias: {text}");
+        assert!(text.contains("Minor CHOCH up"), "{text}");
+    }
+}
+
+#[test]
+fn ctcstructure_reports_wick_body_and_close_beyond_as_separate_evidence() {
+    let prices = [100.0, 110.0, 100.0, 90.0, 100.0, 112.0, 100.0, 80.0, 90.0, 100.0];
+    let prefix: Vec<Candle> = prices.iter().enumerate().map(|(i, close)| Candle {
+        open_time: i as i64 * HOUR,
+        open: *close,
+        high: *close + 1.0,
+        low: *close - 1.0,
+        close: *close,
+        volume: 1.0,
+        quote_volume: None,
+        taker_buy: None,
+    }).collect();
+    let inputs = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let evidence = [
+        (100.0, 115.0, 99.0, 100.0, "Wick sweep of high"),
+        (114.0, 116.0, 99.0, 100.0, "Body crossed high · close back inside"),
+        (100.0, 116.0, 99.0, 115.0, "External break up · bias not established"),
+    ];
+    for (open, high, low, close, expected) in evidence {
+        let mut bars = prefix.clone();
+        bars.push(Candle { open_time: 10 * HOUR, open, high, low, close, volume: 1.0, quote_volume: None, taker_buy: None });
+        bars.push(Candle { open_time: 11 * HOUR, open: 100.0, high: 101.0, low: 99.0, close: 100.0, volume: 1.0, quote_volume: None, taker_buy: None });
+        let text = run_source_with("ctcstructure", &inputs, &bars).table.unwrap().cells.into_iter().map(|cell| cell.text).collect::<Vec<_>>().join(" ");
+        assert!(text.contains(expected), "expected {expected:?}: {text}");
+    }
+    let mut stale = prefix.clone();
+    stale.push(Candle { open_time: 10 * HOUR, open: 100.0, high: 115.0, low: 99.0, close: 100.0, volume: 1.0, quote_volume: None, taker_buy: None });
+    stale.push(Candle { open_time: 11 * HOUR, open: 100.0, high: 101.0, low: 99.0, close: 100.0, volume: 1.0, quote_volume: None, taker_buy: None });
+    stale.push(Candle { open_time: 12 * HOUR, open: 100.0, high: 101.0, low: 99.0, close: 100.0, volume: 1.0, quote_volume: None, taker_buy: None });
+    let text = run_source_with("ctcstructure", &inputs, &stale).table.unwrap().cells.into_iter().map(|cell| cell.text).collect::<Vec<_>>().join(" ");
+    assert!(!text.contains("Wick sweep of high"), "a past wick is no longer the current condition: {text}");
+}
+
+#[test]
+fn ctcstructure_default_settings_stay_within_the_indicator_limits() {
+    let d = describe(source("ctcstructure")).unwrap();
+    assert_eq!(d.inputs.len(), 10);
+    assert!(!d.own_pane && !d.strategy);
+    let out = run_source("ctcstructure", &[], &candles());
+    assert!(out.table.is_some(), "the current condition stays visible with the default toggles");
+    assert!(out.lines.len() <= 500 && out.labels.len() <= 500 && out.boxes.len() <= 200);
+    assert!(out.alerts.is_empty(), "the reading aid does not emit trade alerts");
 }

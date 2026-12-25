@@ -13,7 +13,7 @@ interface Exports {
   memory: WebAssembly.Memory;
   fx_alloc(len: number): number;
   fx_free(ptr: number, len: number): void;
-  fx_run(src: number, srcLen: number, inputs: number, inputsLen: number, bars: number, n: number, decimals: number, names: number, namesLen: number, others: number): number;
+  fx_run(src: number, srcLen: number, inputs: number, inputsLen: number, bars: number, n: number, decimals: number, names: number, namesLen: number, others: number, lastForming: number): number;
   fx_describe(src: number, srcLen: number): number;
   fx_backtest(src: number, srcLen: number, inputs: number, inputsLen: number, bars: number, n: number, decimals: number, settings: number, settingsLen: number, inner: number, innerN: number, funding: number, fundingN: number): number;
   fx_report_ptr(): number;
@@ -101,7 +101,7 @@ function parseError(t: string): { line: number; col: number; message: string } {
 }
 
 /** What it gives for the chart engine: its text and values as they are, or why it did not run. */
-export function runFormula(x: Exports, src: string, inputs: readonly number[], bars: FormulaBars, decimals: number, others: OtherBars | null = null): { meta: string; values: Float64Array } | { error: string } {
+export function runFormula(x: Exports, src: string, inputs: readonly number[], bars: FormulaBars, decimals: number, others: OtherBars | null = null, lastForming = false): { meta: string; values: Float64Array } | { error: string } {
   const n = bars.time.length;
   const names = encoder.encode(others?.names ?? '');
   const theirs = others?.cols.length ?? 0;
@@ -115,7 +115,7 @@ export function runFormula(x: Exports, src: string, inputs: readonly number[], b
       writeBars(x, bp, bars, n);
       new Uint8Array(x.memory.buffer, np, names.length).set(names);
       if (others) new Float64Array(x.memory.buffer, op, theirs).set(others.cols);
-      const ok = x.fx_run(sp, sl, ip, inputs.length, bp, n, Math.max(0, Math.min(12, Math.round(decimals))), np, names.length, op) === 1;
+      const ok = x.fx_run(sp, sl, ip, inputs.length, bp, n, Math.max(0, Math.min(12, Math.round(decimals))), np, names.length, op, Number(lastForming)) === 1;
       const meta = text(x);
       // Copied out: the module's memory is written again by the next.
       return ok ? { meta, values: new Float64Array(x.memory.buffer, x.fx_values_ptr(), x.fx_values_len()).slice() } : { error: meta };

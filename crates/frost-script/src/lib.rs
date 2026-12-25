@@ -409,6 +409,11 @@ pub fn describe(src: &str) -> Result<Description, Error> {
 /// Run over `bars` with these settings, in the order the script writes them; missing ones take their default.
 /// `decimals` is how many a price of this market is written with, for `price(x)` and `tick`.
 pub fn run(src: &str, inputs: &[f64], bars: &Bars, decimals: u8) -> Result<Output, Error> {
+    run_chart(src, inputs, bars, decimals, false)
+}
+
+/// Run on chart bars. If the final bar is forming, it is the only one where `isconfirmed` is false.
+pub fn run_chart(src: &str, inputs: &[f64], bars: &Bars, decimals: u8, last_forming: bool) -> Result<Output, Error> {
     let n = bars.len();
     if [bars.time.len(), bars.open.len(), bars.high.len(), bars.low.len(), bars.volume.len()].iter().any(|l| *l != n) {
         return Err(Error::whole("the bars' columns differ in length"));
@@ -416,7 +421,7 @@ pub fn run(src: &str, inputs: &[f64], bars: &Bars, decimals: u8) -> Result<Outpu
     if n > MAX_BARS {
         return Err(Error::whole(format!("{MAX_BARS} bars at most")));
     }
-    run::run(&program(src, inputs)?, bars, decimals.min(12), MAX_STEPS)
+    run::run(&program(src, inputs)?, bars, decimals.min(12), MAX_STEPS, last_forming)
 }
 
 /// Run for its alerts, as the server weighs one at a close: as `run`, ending
@@ -434,7 +439,7 @@ pub fn run_alerts(src: &str, inputs: &[f64], bars: &Bars, decimals: u8, steps: u
     if p.alerts.is_empty() {
         return Err(Error::whole("this script has no alert(condition, \"Text\")"));
     }
-    let out = run::run(&p, bars, decimals.min(12), steps)?;
+    let out = run::run(&p, bars, decimals.min(12), steps, false)?;
     if !out.wanted.is_empty() {
         return Err(Error::whole("an alert's script reads its own market alone"));
     }
@@ -456,7 +461,7 @@ pub fn backtest<'a>(src: &str, inputs: &[f64], bars: &'a Bars<'a>, decimals: u8,
         return Err(Error::whole("a strategy enters with long(condition) or short(condition)"));
     }
     let broker = strategy::Broker::new(settings, inner, funding, run::interval_of(bars), n);
-    let (out, report) = run::run_with(&p, bars, decimals.min(12), Some(broker), MAX_STEPS)?;
+    let (out, report) = run::run_with(&p, bars, decimals.min(12), Some(broker), MAX_STEPS, false)?;
     Ok((out, report.unwrap_or_default()))
 }
 

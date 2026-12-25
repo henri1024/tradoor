@@ -602,7 +602,7 @@ class Slot {
     const [wanted, read] = [new Set<string>(), new Set<string>()];
     let failed = false;
     for (const f of run) {
-      const out = runFormula(x, f.source, f.inputs, bars, this.engine.precision(), others);
+      const out = runFormula(x, f.source, f.inputs, bars, this.engine.precision(), others, live);
       this.formulasRan.add(f.id);
       if ('error' in out) {
         failed = true;
