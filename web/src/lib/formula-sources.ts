@@ -4,6 +4,7 @@
  * formula's first text. Loaded with the editor and the settings dialog alone.
  */
 import type { CommunityScript } from './api';
+import type { Category } from './study-schema';
 import atr from '../../../crates/frost-script/sources/atr.frost?raw';
 import avwap from '../../../crates/frost-script/sources/avwap.frost?raw';
 import bb from '../../../crates/frost-script/sources/bb.frost?raw';
@@ -17,6 +18,7 @@ import longshortratio from '../../../crates/frost-script/sources/longshortratio.
 import aggregatedliquidations from '../../../crates/frost-script/sources/aggregatedliquidations.frost?raw';
 import aggregatedvolume from '../../../crates/frost-script/sources/aggregatedvolume.frost?raw';
 import coinbasepremium from '../../../crates/frost-script/sources/coinbasepremium.frost?raw';
+import ctcstructure from '../../../crates/frost-script/sources/ctcstructure.frost?raw';
 import cvdaggregated from '../../../crates/frost-script/sources/cvdaggregated.frost?raw';
 import ichimoku from '../../../crates/frost-script/sources/ichimoku.frost?raw';
 import keltner from '../../../crates/frost-script/sources/keltner.frost?raw';
@@ -66,7 +68,14 @@ export const SOURCES: Record<string, { name: string; source: string }> = {
  * tradoor's own scripts the picker offers beside the built-in indicators, by id
  * (an id with a dot is never one the server gives): what the picker lists, and their text.
  */
-export const BUILT_IN: Record<string, { name: string; about: string; keywords: string; where: string }> = {
+export const BUILT_IN: Record<string, { name: string; about: string; keywords: string; where: string; category?: Category }> = {
+  'tradoor.ctcstructure': {
+    name: 'Candle to Candle Structure',
+    category: 'Levels and structure',
+    where: 'on candles',
+    about: 'A Candle to Candle market-structure reading aid. It marks a latest-pivot internal proxy, waits for a later close through the relevant opposing swing before calling an external level valid, and keeps chart, context and IDM proxy states separate. Pivot length, IDM and bullish mirror behavior are indicator approximations; the channel does not prescribe this exact candle geometry.',
+    keywords: 'candle to candle market structure external internal valid high low BOS CHOCH IDM inducement pullback swing timeframe context setup learning',
+  },
   'tradoor.cvdaggregated': {
     name: 'CVD Aggregated',
     where: 'under candles',
@@ -141,7 +150,7 @@ export const BUILT_IN: Record<string, { name: string; about: string; keywords: s
   },
 };
 
-export const SCRIPTS: Record<string, string> = { 'tradoor.cvdaggregated': cvdaggregated, 'tradoor.aggregatedvolume': aggregatedvolume, 'tradoor.aggregatedliquidations': aggregatedliquidations, 'tradoor.aggregatedfunding': aggregatedfunding, 'tradoor.longshortratio': longshortratio, 'tradoor.obdepth': obdepth, 'tradoor.coinbasepremium': coinbasepremium, 'tradoor.flowmarks': flowmarks, 'tradoor.fvg': fvg, 'tradoor.obv': obv, 'tradoor.emacross': emacross, 'tradoor.smacross': smacross };
+export const SCRIPTS: Record<string, string> = { 'tradoor.cvdaggregated': cvdaggregated, 'tradoor.aggregatedvolume': aggregatedvolume, 'tradoor.aggregatedliquidations': aggregatedliquidations, 'tradoor.aggregatedfunding': aggregatedfunding, 'tradoor.longshortratio': longshortratio, 'tradoor.obdepth': obdepth, 'tradoor.coinbasepremium': coinbasepremium, 'tradoor.flowmarks': flowmarks, 'tradoor.fvg': fvg, 'tradoor.obv': obv, 'tradoor.emacross': emacross, 'tradoor.smacross': smacross, 'tradoor.ctcstructure': ctcstructure };
 
 /** One of them, as the Community gives a script; not found, as it says so. */
 export function builtIn(id: string): CommunityScript & { source: string } {

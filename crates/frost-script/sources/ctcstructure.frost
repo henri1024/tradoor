@@ -1,0 +1,289 @@
+// Candle to Candle market-structure reading aid.
+// Confirmed pivots are observations. Valid levels require a later close through
+// the relevant opposing swing. HTF layers sample only completed source candles.
+
+input leftLen = 2 min 1 max 20 "Pivot left"
+input rightLen = 2 min 1 max 20 "Pivot right"
+input showContext = false "Show context timeframe"
+input contextTf = "4h" from "4h", "1D", "1W" "Context timeframe"
+input showSetup = false "Show IDM/setup timeframe"
+input setupTf = "1h" from "1h", "4h", "1D" "Setup timeframe"
+input swingMode = "Wait when ambiguous" from "Wait when ambiguous", "Use fixed heuristic" "Swing role"
+input chochMode = "Possible shift · await structure" from "Possible shift · await structure", "Switch bias on confirmed CHOCH" "CHOCH transition"
+input tablePos = "Top right" from "Top right", "Top left", "Bottom right", "Bottom left" "Table position"
+
+// This detector is called once per independently sampled timeframe. In the
+// higher-timeframe calls, update is true only at a new timeframe boundary and
+// OHLC is the previous completed source candle.
+fn structure(o, h, l, c, update, enabled) {
+  state sampleHigh = list()
+  state sampleLow = list()
+  state lastPivotHigh = na
+  state lastPivotLow = na
+  state priorPivotHigh = na
+  state priorPivotLow = na
+  state candidateHigh = na
+  state candidateLow = na
+  state highNeed = na
+  state lowNeed = na
+  state validHigh = na
+  state validLow = na
+  state internalHigh = na
+  state internalLow = na
+  state internalHighBroken = false
+  state internalLowBroken = false
+  state bias = 0
+  state highCount = 0
+  state lowCount = 0
+  state highBroken = false
+  state lowBroken = false
+  state possibleShift = false
+  state highAmbiguous = false
+  state lowAmbiguous = false
+  state eventText = ""
+  state idmSide = 0
+  state idmLevel = na
+  state idmTaken = false
+
+  window = leftLen + rightLen + 1
+  if enabled and update {
+    ambiguousWait = highAmbiguous or lowAmbiguous
+    eventText = ""
+    // Resolve a waiting candidate against the levels known before this bar's
+    // newly confirmed pivot can start a different pullback.
+    if not isna(candidateLow) and not isna(highNeed) and c > highNeed {
+      if lowCount > 1 and swingMode == "Wait when ambiguous" {
+        eventText = "WAIT · swing role ambiguous"
+        ambiguousWait = true
+        lowAmbiguous = true
+      } else {
+        validLow = candidateLow
+        lowBroken = false
+        candidateLow = na
+        lowCount = 0
+        lowAmbiguous = false
+      }
+    }
+    if not isna(candidateHigh) and not isna(lowNeed) and c < lowNeed {
+      if highCount > 1 and swingMode == "Wait when ambiguous" {
+        eventText = "WAIT · swing role ambiguous"
+        ambiguousWait = true
+        highAmbiguous = true
+      } else {
+        validHigh = candidateHigh
+        highBroken = false
+        candidateHigh = na
+        highCount = 0
+        highAmbiguous = false
+      }
+    }
+    sampleHigh.push(h)
+    sampleLow.push(l)
+    if sampleHigh.size() > window {
+      sampleHigh.shift()
+      sampleLow.shift()
+    }
+    if sampleHigh.size() == window {
+      centerHigh = sampleHigh.get(leftLen)
+      centerLow = sampleLow.get(leftLen)
+      isHigh = true
+      isLow = true
+      for i = 0 to window - 1 {
+        if i != rightLen and sampleHigh.get(i) >= centerHigh {
+          isHigh = false
+        }
+        if i != rightLen and sampleLow.get(i) <= centerLow {
+          isLow = false
+        }
+      }
+      if isHigh {
+        internalHigh = centerHigh
+        internalHighBroken = false
+        priorPivotHigh = lastPivotHigh
+        lastPivotHigh = centerHigh
+        highCount = highCount + 1
+        candidateHigh = isna(candidateHigh) or swingMode == "Use fixed heuristic" and centerHigh > candidateHigh ? centerHigh : candidateHigh
+        lowNeed = lastPivotLow
+        idmSide = 0
+        idmLevel = lowNeed
+        idmTaken = false
+        if not isna(priorPivotHigh) and not isna(lastPivotLow) and not isna(priorPivotLow) {
+          if lastPivotHigh > priorPivotHigh and lastPivotLow > priorPivotLow {
+            bias = 1
+            possibleShift = false
+          }
+          if lastPivotHigh < priorPivotHigh and lastPivotLow < priorPivotLow {
+            bias = -1
+            possibleShift = false
+          }
+        }
+      }
+      if isLow {
+        internalLow = centerLow
+        internalLowBroken = false
+        priorPivotLow = lastPivotLow
+        lastPivotLow = centerLow
+        lowCount = lowCount + 1
+        candidateLow = isna(candidateLow) or swingMode == "Use fixed heuristic" and centerLow < candidateLow ? centerLow : candidateLow
+        highNeed = lastPivotHigh
+        idmSide = 1
+        idmLevel = highNeed
+        idmTaken = false
+        if not isna(lastPivotHigh) and not isna(priorPivotHigh) and not isna(priorPivotLow) {
+          if lastPivotHigh > priorPivotHigh and lastPivotLow > priorPivotLow {
+            bias = 1
+            possibleShift = false
+          }
+          if lastPivotHigh < priorPivotHigh and lastPivotLow < priorPivotLow {
+            bias = -1
+            possibleShift = false
+          }
+        }
+      }
+    }
+
+    if not isna(candidateLow) and not isna(highNeed) and c > highNeed {
+      if lowCount > 1 and swingMode == "Wait when ambiguous" {
+        eventText = "WAIT · swing role ambiguous"
+        ambiguousWait = true
+        lowAmbiguous = true
+      } else {
+        validLow = candidateLow
+        lowBroken = false
+        candidateLow = na
+        lowCount = 0
+        lowAmbiguous = false
+      }
+    }
+    if not isna(candidateHigh) and not isna(lowNeed) and c < lowNeed {
+      if highCount > 1 and swingMode == "Wait when ambiguous" {
+        eventText = "WAIT · swing role ambiguous"
+        ambiguousWait = true
+        highAmbiguous = true
+      } else {
+        validHigh = candidateHigh
+        highBroken = false
+        candidateHigh = na
+        highCount = 0
+        highAmbiguous = false
+      }
+    }
+    if not ambiguousWait and not isna(internalHigh) and not internalHighBroken and h > internalHigh {
+      if c > internalHigh {
+        eventText = bias == 1 ? "Internal BOS up · close" : bias == -1 ? "Minor CHOCH up · close" : "Internal break up · bias not established"
+        internalHighBroken = true
+      } else if max(o, c) > internalHigh {
+        eventText = "Internal body cross high · close back"
+      } else {
+        eventText = "Internal wick sweep high"
+      }
+    }
+    if not ambiguousWait and not isna(internalLow) and not internalLowBroken and l < internalLow {
+      if c < internalLow {
+        eventText = bias == -1 ? "Internal BOS down · close" : bias == 1 ? "Minor CHOCH down · close" : "Internal break down · bias not established"
+        internalLowBroken = true
+      } else if min(o, c) < internalLow {
+        eventText = "Internal body cross low · close back"
+      } else {
+        eventText = "Internal wick sweep low"
+      }
+    }
+    if not ambiguousWait and not isna(validHigh) and not highBroken and h > validHigh {
+      if c > validHigh {
+        eventText = bias == 1 ? (o <= validHigh ? "External BOS up · body + close" : "External BOS up · close beyond") : bias == -1 ? (o <= validHigh ? "External major CHOCH up · body + close" : "External major CHOCH up · close beyond") : "External break up · bias not established"
+        if bias == -1 and chochMode == "Switch bias on confirmed CHOCH" {
+          bias = 1
+          possibleShift = false
+        } else if bias == -1 {
+          possibleShift = true
+        }
+        highBroken = true
+      } else if max(o, c) > validHigh {
+        eventText = "Body crossed high · close back inside"
+      } else {
+        eventText = "Wick sweep of high"
+      }
+    }
+    if not ambiguousWait and not isna(validLow) and not lowBroken and l < validLow {
+      if c < validLow {
+        eventText = bias == -1 ? (o >= validLow ? "External BOS down · body + close" : "External BOS down · close beyond") : bias == 1 ? (o >= validLow ? "External major CHOCH down · body + close" : "External major CHOCH down · close beyond") : "External break down · bias not established"
+        if bias == 1 and chochMode == "Switch bias on confirmed CHOCH" {
+          bias = -1
+          possibleShift = false
+        } else if bias == 1 {
+          possibleShift = true
+        }
+        lowBroken = true
+      } else if min(o, c) < validLow {
+        eventText = "Body crossed low · close back inside"
+      } else {
+        eventText = "Wick sweep of low"
+      }
+    }
+    if idmSide == 1 and not isna(idmLevel) and h > idmLevel {
+      idmTaken = true
+    }
+    if idmSide == 0 and not isna(idmLevel) and l < idmLevel {
+      idmTaken = true
+    }
+  }
+
+  biasText = bias == 1 ? "Bullish" : bias == -1 ? "Bearish" : "Not established"
+  highText = not isna(validHigh) ? (highBroken ? "High (broken) " : "High ") + str(round(validHigh, 2)) : "WAIT valid high"
+  lowText = not isna(validLow) ? (lowBroken ? "Low (broken) " : "Low ") + str(round(validLow, 2)) : "WAIT valid low"
+  candidateText = not isna(candidateHigh) ? "Candidate high " + str(round(candidateHigh, 2)) : ""
+  candidateText = not isna(candidateLow) ? (candidateText == "" ? "Candidate low " + str(round(candidateLow, 2)) : candidateText + " · candidate low " + str(round(candidateLow, 2))) : candidateText
+  rangeText = not isna(validHigh) and not isna(validLow) ? highText + " · " + lowText : not isna(validHigh) ? highText + " · WAIT valid low" : not isna(validLow) ? "WAIT valid high · " + lowText : "WAIT · valid range incomplete"
+  rangeText = candidateText == "" ? rangeText : rangeText + " · " + candidateText
+  statusText = sampleHigh.size() < window ? "WAIT · building reference structure" : highAmbiguous or lowAmbiguous ? "WAIT · swing role ambiguous" : possibleShift ? "Possible shift · awaiting new structure" : eventText != "" ? eventText : biasText
+  idmText = isna(idmLevel) ? "IDM proxy not formed" : idmTaken ? "IDM proxy taken · look for POI" : "IDM proxy waiting · " + str(round(idmLevel, 2))
+  return biasText, rangeText, statusText, idmText, validHigh, validLow, highBroken, lowBroken
+}
+
+chartBias, chartRange, chartStatus, chartIdm, chartValidHigh, chartValidLow, chartHighBroken, chartLowBroken = structure(open, high, low, close, not islast, true)
+contextOpen = open(contextTf, 1)
+contextHigh = high(contextTf, 1)
+contextLow = low(contextTf, 1)
+contextClose = close(contextTf, 1)
+contextMs = 604800000
+if contextTf == "4h" { contextMs = 14400000 }
+if contextTf == "1D" { contextMs = 86400000 }
+contextKey = contextTf == "1W" ? floor((time - 345600000) / contextMs) : floor(time / contextMs)
+contextReady = contextMs > interval
+contextBias, contextRange, contextStatus, contextIdm, contextValidHigh, contextValidLow, contextHighBroken, contextLowBroken = structure(contextOpen, contextHigh, contextLow, contextClose, changed(contextKey) and not islast, showContext and contextReady)
+setupOpen = open(setupTf, 1)
+setupHigh = high(setupTf, 1)
+setupLow = low(setupTf, 1)
+setupClose = close(setupTf, 1)
+setupMs = 86400000
+if setupTf == "1h" { setupMs = 3600000 }
+if setupTf == "4h" { setupMs = 14400000 }
+setupReady = setupMs > interval
+setupBias, setupRange, setupStatus, setupIdm, setupValidHigh, setupValidLow, setupHighBroken, setupLowBroken = structure(setupOpen, setupHigh, setupLow, setupClose, changed(floor(time / setupMs)) and not islast, showSetup and setupReady)
+
+table(tablePos)
+if islast {
+  if not isna(chartValidHigh) {
+    line(bar, chartValidHigh, rightedge, chartValidHigh, color = chartHighBroken ? gray : red, width = 2, style = chartHighBroken ? dashed : solid)
+    label(rightedge, chartValidHigh, chartHighBroken ? "Broken external high" : "External valid high", color = chartHighBroken ? gray : red, textcolor = white, place = above, size = small)
+  }
+  if not isna(chartValidLow) {
+    line(bar, chartValidLow, rightedge, chartValidLow, color = chartLowBroken ? gray : green, width = 2, style = chartLowBroken ? dashed : solid)
+    label(rightedge, chartValidLow, chartLowBroken ? "Broken external low" : "External valid low", color = chartLowBroken ? gray : green, textcolor = white, place = below, size = small)
+  }
+  cell(0, 0, "Candle to Candle · reading aid", white, #252b36)
+  cell(0, 1, "Reference · chart", white, #252b36)
+  cell(1, 1, chartBias + " · " + chartRange, white, #252b36)
+  cell(0, 2, "Current condition", white, #252b36)
+  cell(1, 2, chartStatus, white, #252b36)
+  cell(0, 3, "Context · " + contextTf, white, #252b36)
+  cell(1, 3, showContext ? (contextReady ? contextBias + " · " + contextRange + " · " + contextStatus : "Choose a timeframe above chart") : "OFF", white, #252b36)
+  cell(0, 4, "IDM/setup · " + setupTf, white, #252b36)
+  cell(1, 4, showSetup ? (setupReady ? setupIdm + " · " + setupStatus : "Choose a timeframe above chart") : "OFF", white, #252b36)
+  cell(0, 5, "Method limits", white, #252b36)
+  cell(1, 5, "Internal pivot proxy · HTFs must be above chart · gaps unchecked", white, #252b36)
+  cell(0, 6, "Channel wording", white, #252b36)
+  cell(1, 6, "Channel says body break; close beyond is this setting's rule", white, #252b36)
+  cell(0, 7, "Swing role", white, #252b36)
+  cell(1, 7, swingMode == "Use fixed heuristic" ? "Heuristic · highest/lowest swing · bullish mirror provisional" : "WAIT on ambiguous role · bullish mirror provisional", white, #252b36)
+}

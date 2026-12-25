@@ -52,6 +52,18 @@ sources/*.frost  tradoor's built-in indicators written in Frost Script, EMA and 
 
 Each built-in's file gives exactly the numbers of the indicator it is named after, and shows in that indicator's Source tab. They are the best place to start.
 
+## Candle to Candle Structure
+
+`ctcstructure.frost` is an overlay reading aid based on the Candle to Candle channel notes. It shows a chart-timeframe reference plus independently toggled context and IDM/setup timeframe layers. Each layer builds its own pivot and validation state from its own candles; a setup timeframe event cannot confirm the chart or context structure.
+
+- A pivot stays a candidate until a later completed candle closes beyond the relevant opposing swing. The chart's newest candle is not processed, and higher-timeframe layers sample the previous completed candle at a UTC timeframe boundary.
+- The latest confirmed pivot is an **internal proxy**. External valid levels need the opposing swing take. A same-direction external break is labelled BOS; an internal countertrend close is labelled minor CHOCH; an external countertrend close is labelled major CHOCH. These are simplified pivot-based labels, not a complete automated reading of every channel example.
+- The `Pivot left` and `Pivot right` settings are an indicator pivot proxy, not a pivot definition prescribed by the channel. `IDM proxy` is also an explicit approximation of the channel's inducement/setup discussion.
+- The channel says “body break” without defining exact OHLC geometry. This indicator distinguishes a wick sweep, a body crossing that closes back inside, a body crossing that closes beyond, and a close beyond after a gap. External confirmation uses a close beyond.
+- Ambiguous swing roles default to `WAIT`. The optional fixed heuristic takes the highest high or lowest low among confirmed swings in the current pullback. The bullish mirror and IDM proxy remain practice hypotheses, not universal channel rules.
+- The indicator reports possible shifts after countertrend external breaks by default. It is observational and does not place orders or identify a POI.
+- The selected context and setup timeframes must be above the chart timeframe. The script checks this and suppresses a layer when it is equal to or below the chart. Frost Script reads higher-timeframe OHLCV, not lower-timeframe candles. The script waits for the previous higher-timeframe candle, but does not detect missing chart bars inside that candle; inspect data coverage before relying on an HTF state.
+
 ## Tests
 
 ```sh
