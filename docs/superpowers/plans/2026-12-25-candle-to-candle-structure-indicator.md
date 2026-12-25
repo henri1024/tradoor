@@ -26,7 +26,7 @@
 ## Review Focus
 
 - **First loaded bars do not contain enough swing history.** Show `WAIT · building reference structure` and omit valid-level/BOS/CHOCH claims until the required pivots exist. Test with fewer than the chosen pivot confirmation bars.
-- **Two candidate swings can plausibly control the external range.** In the default mode, display the candidate levels and `WAIT · swing role ambiguous`; never emit an external BOS, major CHOCH, or range update from the ambiguous selection. Test a fixture with two candidate highs before a break.
+- **Two candidate swings can plausibly control the external range.** In the default mode, display `WAIT · swing role ambiguous`, report how many same-side swings compete, and suppress a single candidate price that could be mistaken for the current reference; never emit an external BOS, major CHOCH, or range update from the ambiguous selection. Test fixtures with competing candidate highs and lows before a break.
 - **A wick, body crossing, and candle close disagree.** Display the observed category and confirm external breaks only on close beyond under the selected default. Test wick-only, body-cross-and-close-back, and close-beyond candles.
 - **Context and setup timeframes differ.** Keep independent states and show each selected timeframe beside its status. Test chart M5 with context 4h and setup 1h, and compare the output after changing only the newest forming chart candle.
 - **The realtime higher-timeframe candle is still forming.** Sample only the previous completed higher-timeframe candle at a UTC boundary. Frost does not expose full bucket coverage, so gaps inside an HTF candle remain a visible limitation.

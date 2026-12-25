@@ -30,4 +30,11 @@ Plan: `2026-12-25-candle-to-candle-structure-indicator.md`
 - VPS: backed up `/opt/tradoor/compose.yml` to `compose.yml.before-ctcstructure-20261225`, changed only server/recorder image refs, then ran `docker compose config --quiet` and `docker compose up -d server recorder`. Both containers are running; PostgreSQL stayed running and healthy. Public `/api/health` returned `{"db":true,"local":true,"ok":true}`. No migrations were pending.
 - `git diff --check`: clean.
 
+## Follow-up: stale candidate swing display
+
+- User identified candidate lows that were too low to trust. The source confirmed the cause: in the default wait mode, the first same-side pivot price stayed in `candidateLow`/`candidateHigh`, while subsequent pivots only increased a counter. The ambiguity status was delayed until a later break condition.
+- Regression test was observed failing before the fix (`Not established` with a stale numeric candidate). The corrected behavior enters `WAIT · swing role ambiguous` when a second same-side pivot competes and displays the candidate count instead of the first price. A fixed heuristic still displays its selected price.
+- Follow-up verification: Frost suite passed 91 tests; server showcase registry passed; web type-check and build passed. The Vite large-chunk advisory remains.
+- The user asked to skip Chrome verification for this follow-up. Manual deployment loaded `tradoor:ctcstructure-ambiguity-20261225` on the VPS and recreated server/recorder; both report running, PostgreSQL is healthy, and public `/api/health` returned `{"db":true,"local":true,"ok":true}`. The deployed formula source asset contains `Candidate low role ambiguous`. No CI or browser test was used.
+
 Final review: independent review findings were handled. A stale event label was reset per completed source candle and covered by a regression test (verified failing before the fix); invalid lower/equal timeframe layers are suppressed and covered by a test. The weekly boundary finding was rejected after checking Tradoor's `week_index` implementation, which uses the same four-day subtraction and Monday UTC boundary.

@@ -102,6 +102,10 @@ fn structure(o, h, l, c, update, enabled) {
         priorPivotHigh = lastPivotHigh
         lastPivotHigh = centerHigh
         highCount = highCount + 1
+        if highCount > 1 and swingMode == "Wait when ambiguous" {
+          highAmbiguous = true
+          ambiguousWait = true
+        }
         candidateHigh = isna(candidateHigh) or swingMode == "Use fixed heuristic" and centerHigh > candidateHigh ? centerHigh : candidateHigh
         lowNeed = lastPivotLow
         idmSide = 0
@@ -124,6 +128,10 @@ fn structure(o, h, l, c, update, enabled) {
         priorPivotLow = lastPivotLow
         lastPivotLow = centerLow
         lowCount = lowCount + 1
+        if lowCount > 1 and swingMode == "Wait when ambiguous" {
+          lowAmbiguous = true
+          ambiguousWait = true
+        }
         candidateLow = isna(candidateLow) or swingMode == "Use fixed heuristic" and centerLow < candidateLow ? centerLow : candidateLow
         highNeed = lastPivotHigh
         idmSide = 1
@@ -231,8 +239,9 @@ fn structure(o, h, l, c, update, enabled) {
   biasText = bias == 1 ? "Bullish" : bias == -1 ? "Bearish" : "Not established"
   highText = not isna(validHigh) ? (highBroken ? "High (broken) " : "High ") + str(round(validHigh, 2)) : "WAIT valid high"
   lowText = not isna(validLow) ? (lowBroken ? "Low (broken) " : "Low ") + str(round(validLow, 2)) : "WAIT valid low"
-  candidateText = not isna(candidateHigh) ? "Candidate high " + str(round(candidateHigh, 2)) : ""
-  candidateText = not isna(candidateLow) ? (candidateText == "" ? "Candidate low " + str(round(candidateLow, 2)) : candidateText + " · candidate low " + str(round(candidateLow, 2))) : candidateText
+  candidateText = not isna(candidateHigh) ? (highAmbiguous ? "Candidate high role ambiguous · " + str(highCount) + " swings" : "Candidate high " + str(round(candidateHigh, 2))) : ""
+  candidateLowText = not isna(candidateLow) ? (lowAmbiguous ? "Candidate low role ambiguous · " + str(lowCount) + " swings" : "Candidate low " + str(round(candidateLow, 2))) : ""
+  candidateText = candidateLowText == "" ? candidateText : candidateText == "" ? candidateLowText : candidateText + " · " + candidateLowText
   rangeText = not isna(validHigh) and not isna(validLow) ? highText + " · " + lowText : not isna(validHigh) ? highText + " · WAIT valid low" : not isna(validLow) ? "WAIT valid high · " + lowText : "WAIT · valid range incomplete"
   rangeText = candidateText == "" ? rangeText : rangeText + " · " + candidateText
   statusText = sampleHigh.size() < window ? "WAIT · building reference structure" : highAmbiguous or lowAmbiguous ? "WAIT · swing role ambiguous" : possibleShift ? "Possible shift · awaiting new structure" : eventText != "" ? eventText : biasText

@@ -1212,6 +1212,30 @@ fn ctcstructure_waits_for_the_opposing_swing_take_before_showing_a_valid_range()
 }
 
 #[test]
+fn ctcstructure_does_not_show_a_stale_candidate_low_as_current_when_swings_are_ambiguous() {
+    let prices = [100.0, 110.0, 100.0, 90.0, 100.0, 106.0, 100.0, 92.0, 100.0, 99.0, 98.0];
+    let bars: Vec<Candle> = prices.iter().enumerate().map(|(i, close)| Candle {
+        open_time: i as i64 * HOUR,
+        open: *close,
+        high: *close + 1.0,
+        low: *close - 1.0,
+        close: *close,
+        volume: 1.0,
+        quote_volume: None,
+        taker_buy: None,
+    }).collect();
+    let out = run_source_with("ctcstructure", &[1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], &bars);
+    let cells = out.table.unwrap().cells;
+    let condition = cells.iter().find(|cell| cell.col == 1 && cell.row == 2).unwrap();
+    let range = cells.iter().find(|cell| cell.col == 1 && cell.row == 1).unwrap();
+    assert_eq!(condition.text, "WAIT · swing role ambiguous");
+    assert!(range.text.contains("Candidate low role ambiguous"), "the table names the role uncertainty: {}", range.text);
+    assert!(!range.text.contains("Candidate low 89"), "do not keep presenting the first low as current: {}", range.text);
+    assert!(range.text.contains("Candidate high role ambiguous"), "high candidates get the same conservative treatment: {}", range.text);
+    assert!(!range.text.contains("Candidate high 111"), "do not keep presenting the first high as current: {}", range.text);
+}
+
+#[test]
 fn ctcstructure_waits_on_ambiguous_swings_until_the_heuristic_is_selected() {
     let prices = [100.0, 110.0, 100.0, 90.0, 100.0, 112.0, 100.0, 80.0, 90.0, 115.0, 95.0];
     let bars: Vec<Candle> = prices.iter().enumerate().map(|(i, close)| Candle {
