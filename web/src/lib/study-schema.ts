@@ -193,6 +193,13 @@ export function studyId(def: Pick<StudyDefinition, 'kind' | 'params'>, values: r
 
 export const defaultId = (def: StudyDefinition): string => studyId(def, def.params.map((p) => p.default));
 
+const CTC_KIND = 'fx-tradoor.ctcstructure';
+
+/** Older CTC layouts stored nine or ten inputs for the previous pivot model. */
+export function studyInputValues(kind: string, values: number[]): number[] {
+  return kind === CTC_KIND && values.length > 5 ? [] : values;
+}
+
 const ANOTHER_AVERAGE = [50, 200, 20, 100, 9, 21, 34, 55, 89, 144, 233];
 
 /** One more of a study already on the chart: a study's identity is its parameters, so its first takes a value not yet there. Null where there is none to pick. */
@@ -438,10 +445,10 @@ const ownerOf = (key: string): string => key.slice(0, key.indexOf('/'));
 /** The one saved for `kind` in a workspace's `studyDefaults`, where it reads as one. */
 export function savedDefault(all: Record<string, unknown> | undefined, kind: string): StudyDefault | null {
   const raw = all?.[kind];
-  if (!KIND.test(kind) || typeof raw !== 'object' || raw === null) return null;
+  if ((!KIND.test(kind) && kind !== CTC_KIND) || typeof raw !== 'object' || raw === null) return null;
   const { params, styles } = raw as { params?: unknown; styles?: unknown };
   if (!Array.isArray(params) || params.length > 64 || !params.every((v) => typeof v === 'number' && Number.isFinite(v))) return null;
-  return { params, styles: readStyles(styles) };
+  return { params: studyInputValues(kind, params), styles: readStyles(styles) };
 }
 
 /** The workspace's `studyDefaults` with `saved` for `kind`, or with it forgotten at null. */

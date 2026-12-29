@@ -1,377 +1,778 @@
-// Candle to Candle market-structure reading aid.
-// Confirmed pivots are observations. Valid levels require a later close through
-// the relevant opposing swing. HTF layers sample only completed source candles.
+// Candle to Candle Market Structure. Decisions use closed chart candles.
+input showExternalZigzag = true "External zigzag"
+input showInternalZigzag = true "Internal zigzag"
+input showInternal = false "Internal swing and break labels"
+input showEvidence = true "Wick sweeps and break evidence"
+input showStatus = true "Status table"
 
-input leftLen = 2 min 1 max 20 "Pivot left"
-input rightLen = 2 min 1 max 20 "Pivot right"
-input showContext = false "Show context timeframe"
-input contextTf = "4h" from "4h", "1D", "1W" "Context timeframe"
-input showSetup = false "Show IDM/setup timeframe"
-input setupTf = "1h" from "1h", "4h", "1D" "Setup timeframe"
-input swingMode = "Wait when ambiguous" from "Wait when ambiguous", "Use fixed heuristic" "Swing role"
-input chochMode = "Possible shift · await structure" from "Possible shift · await structure", "Switch bias on confirmed CHOCH" "CHOCH transition"
-input tablePos = "Top right" from "Top right", "Top left", "Bottom right", "Bottom left" "Table position"
-input legsToKeep = 12 min 0 max 100 "Recent legs per layer (0 hides)"
+// A side contains swing triples (price, extreme bar, known bar) and scalar fields.
+turn = 0
+valid = 3
+candidate = 6
+idm = 9
+legPrice = 12
+legBar = 13
+validOn = 14
+broken = 15
+internalTaken = 16
+lastPattern = 17
+idmFormed = 18
+idmTaken = 19
+referenceAnchor = 20
+candidateReference = 21
+candidateReferenceKnown = 22
+candidateAmbiguous = 23
+referencesOverflow = 24
+pullbacksOverflow = 25
 
-fn keepLeg(highBar, highPrice, lowBar, lowPrice, col, weight, pattern, replace) {
-  state legs = list()
-  if replace and legs.size() > 0 {
-    delete(legs.pop())
-  }
-  if legs.size() >= legsToKeep {
-    delete(legs.shift())
-  }
-  highFirst = highBar < lowBar
-  leg = line(highFirst ? highBar : lowBar, highFirst ? highPrice : lowPrice,
-    highFirst ? lowBar : highBar, highFirst ? lowPrice : highPrice,
-    color = col, width = weight, style = pattern)
-  legs.push(leg)
+// Market state fields shared by both sides.
+bias = 0
+pending = 1
+pendingSince = 2
+baselineHigh = 3
+baselineLow = 4
+
+fn beyond(price, level, direction) {
+  return direction == 1 ? price > level : price < level
 }
 
-// This detector is called once per independently sampled timeframe. In the
-// higher-timeframe calls, update is true only at a new timeframe boundary and
-// OHLC is the previous completed source candle.
-fn structure(o, h, l, c, update, enabled, drawTrendlines) {
-  state sampleHigh = list()
-  state sampleLow = list()
-  state lastPivotHigh = na
-  state lastPivotLow = na
-  state priorPivotHigh = na
-  state priorPivotLow = na
-  state candidateHigh = na
-  state candidateLow = na
-  state candidateHighBar = na
-  state candidateLowBar = na
-  state highNeed = na
-  state lowNeed = na
-  state validHigh = na
-  state validLow = na
-  state validHighBar = na
-  state validLowBar = na
-  state internalHigh = na
-  state internalLow = na
-  state internalHighBar = na
-  state internalLowBar = na
-  state lastInternalSide = 0
-  state drawnValidHighBar = -1
-  state drawnValidLowBar = -1
-  state internalHighBroken = false
-  state internalLowBroken = false
-  state bias = 0
-  state highCount = 0
-  state lowCount = 0
-  state highBroken = false
-  state lowBroken = false
-  state possibleShift = false
-  state highAmbiguous = false
-  state lowAmbiguous = false
-  state eventText = ""
-  state externalEvent = ""
-  state idmSide = 0
-  state idmLevel = na
-  state idmTaken = false
-
-  window = leftLen + rightLen + 1
-  if enabled and update {
-    ambiguousWait = highAmbiguous or lowAmbiguous
-    eventText = ""
-    externalEvent = ""
-    // Resolve a waiting candidate against the levels known before this bar's
-    // newly confirmed pivot can start a different pullback.
-    if not isna(candidateLow) and not isna(highNeed) and c > highNeed {
-      if lowCount > 1 and swingMode == "Wait when ambiguous" {
-        eventText = "WAIT · swing role ambiguous"
-        ambiguousWait = true
-      } else {
-        validLow = candidateLow
-        validLowBar = candidateLowBar
-        lowBroken = false
-      }
-      // The opposing close ends this candidate sequence even when no pivot can be promoted.
-      candidateLow = na
-      candidateLowBar = na
-      lowCount = 0
-      lowAmbiguous = false
-    }
-    if not isna(candidateHigh) and not isna(lowNeed) and c < lowNeed {
-      if highCount > 1 and swingMode == "Wait when ambiguous" {
-        eventText = "WAIT · swing role ambiguous"
-        ambiguousWait = true
-      } else {
-        validHigh = candidateHigh
-        validHighBar = candidateHighBar
-        highBroken = false
-      }
-      candidateHigh = na
-      candidateHighBar = na
-      highCount = 0
-      highAmbiguous = false
-    }
-    sampleHigh.push(h)
-    sampleLow.push(l)
-    if sampleHigh.size() > window {
-      sampleHigh.shift()
-      sampleLow.shift()
-    }
-    if sampleHigh.size() == window {
-      centerHigh = sampleHigh.get(leftLen)
-      centerLow = sampleLow.get(leftLen)
-      isHigh = true
-      isLow = true
-      for i = 0 to window - 1 {
-        if i != leftLen and sampleHigh.get(i) >= centerHigh {
-          isHigh = false
-        }
-        if i != leftLen and sampleLow.get(i) <= centerLow {
-          isLow = false
-        }
-      }
-      // OHLC cannot order a high and low confirmed on the same candle.
-      internalTurnHigh = isHigh and not isLow and (lastInternalSide != 1 or centerHigh > internalHigh)
-      internalTurnLow = isLow and not isHigh and (lastInternalSide != -1 or centerLow < internalLow)
-      if internalTurnHigh {
-        internalHigh = centerHigh
-        internalHighBar = bar - rightLen
-        internalHighBroken = false
-      }
-      if internalTurnLow {
-        internalLow = centerLow
-        internalLowBar = bar - rightLen
-        internalLowBroken = false
-      }
-      if internalTurnHigh or internalTurnLow {
-        side = internalTurnHigh ? 1 : -1
-        if drawTrendlines and legsToKeep > 0 and not isna(internalHighBar) and not isna(internalLowBar) {
-          keepLeg(internalHighBar, internalHigh, internalLowBar, internalLow, #2962ff, 1.5, dotted, lastInternalSide == side)
-        }
-        lastInternalSide = side
-      }
-      if isHigh {
-        priorPivotHigh = lastPivotHigh
-        lastPivotHigh = centerHigh
-        highCount = highCount + 1
-        if highCount > 1 and swingMode == "Wait when ambiguous" {
-          highAmbiguous = true
-          ambiguousWait = true
-        }
-        replaceCandidateHigh = isna(candidateHigh) or swingMode == "Use fixed heuristic" and (centerHigh > candidateHigh or (isna(lowNeed) and not isna(lastPivotLow)))
-        if replaceCandidateHigh {
-          candidateHigh = centerHigh
-          candidateHighBar = bar - rightLen
-          lowNeed = lastPivotLow
-        } else if highAmbiguous {
-          // In WAIT mode the latest reference can end the disputed sequence.
-          lowNeed = lastPivotLow
-        }
-        idmSide = 0
-        idmLevel = lastPivotLow
-        idmTaken = false
-        if not isna(priorPivotHigh) and not isna(lastPivotLow) and not isna(priorPivotLow) {
-          if lastPivotHigh > priorPivotHigh and lastPivotLow > priorPivotLow {
-            bias = 1
-            possibleShift = false
-          }
-          if lastPivotHigh < priorPivotHigh and lastPivotLow < priorPivotLow {
-            bias = -1
-            possibleShift = false
-          }
-        }
-      }
-      if isLow {
-        priorPivotLow = lastPivotLow
-        lastPivotLow = centerLow
-        lowCount = lowCount + 1
-        if lowCount > 1 and swingMode == "Wait when ambiguous" {
-          lowAmbiguous = true
-          ambiguousWait = true
-        }
-        replaceCandidateLow = isna(candidateLow) or swingMode == "Use fixed heuristic" and (centerLow < candidateLow or (isna(highNeed) and not isna(lastPivotHigh)))
-        if replaceCandidateLow {
-          candidateLow = centerLow
-          candidateLowBar = bar - rightLen
-          highNeed = lastPivotHigh
-        } else if lowAmbiguous {
-          highNeed = lastPivotHigh
-        }
-        idmSide = 1
-        idmLevel = lastPivotHigh
-        idmTaken = false
-        if not isna(lastPivotHigh) and not isna(priorPivotHigh) and not isna(priorPivotLow) {
-          if lastPivotHigh > priorPivotHigh and lastPivotLow > priorPivotLow {
-            bias = 1
-            possibleShift = false
-          }
-          if lastPivotHigh < priorPivotHigh and lastPivotLow < priorPivotLow {
-            bias = -1
-            possibleShift = false
-          }
-        }
-      }
-    }
-
-    if not isna(candidateLow) and not isna(highNeed) and c > highNeed {
-      if lowCount > 1 and swingMode == "Wait when ambiguous" {
-        eventText = "WAIT · swing role ambiguous"
-        ambiguousWait = true
-      } else {
-        validLow = candidateLow
-        validLowBar = candidateLowBar
-        lowBroken = false
-      }
-      candidateLow = na
-      candidateLowBar = na
-      lowCount = 0
-      lowAmbiguous = false
-    }
-    if not isna(candidateHigh) and not isna(lowNeed) and c < lowNeed {
-      if highCount > 1 and swingMode == "Wait when ambiguous" {
-        eventText = "WAIT · swing role ambiguous"
-        ambiguousWait = true
-      } else {
-        validHigh = candidateHigh
-        validHighBar = candidateHighBar
-        highBroken = false
-      }
-      candidateHigh = na
-      candidateHighBar = na
-      highCount = 0
-      highAmbiguous = false
-    }
-    if drawTrendlines and legsToKeep > 0 and validHigh > validLow and validHighBar != validLowBar {
-      if validHighBar != drawnValidHighBar or validLowBar != drawnValidLowBar {
-        keepLeg(validHighBar, validHigh, validLowBar, validLow, #ff9800, 2, solid, false)
-        drawnValidHighBar = validHighBar
-        drawnValidLowBar = validLowBar
-      }
-    }
-    if not ambiguousWait and not isna(internalHigh) and not internalHighBroken and h > internalHigh {
-      if c > internalHigh {
-        eventText = bias == 1 ? "Internal BOS up · close" : bias == -1 ? "Minor CHOCH up · close" : "Internal break up · bias not established"
-        internalHighBroken = true
-      } else if max(o, c) > internalHigh {
-        eventText = "Internal body cross high · close back"
-      } else {
-        eventText = "Internal wick sweep high"
-      }
-    }
-    if not ambiguousWait and not isna(internalLow) and not internalLowBroken and l < internalLow {
-      if c < internalLow {
-        eventText = bias == -1 ? "Internal BOS down · close" : bias == 1 ? "Minor CHOCH down · close" : "Internal break down · bias not established"
-        internalLowBroken = true
-      } else if min(o, c) < internalLow {
-        eventText = "Internal body cross low · close back"
-      } else {
-        eventText = "Internal wick sweep low"
-      }
-    }
-    // A disputed candidate cannot invalidate an observation at a validated boundary.
-    closeAboveExternal = not isna(validHigh) and not highBroken and c > validHigh
-    if not isna(validHigh) and not highBroken and h > validHigh {
-      if closeAboveExternal {
-        externalEvent = bias == 1 ? (o <= validHigh ? "External BOS up · body + close" : "External BOS up · close beyond") : bias == -1 ? (o <= validHigh ? "External major CHOCH up · body + close" : "External major CHOCH up · close beyond") : "External break up · bias not established"
-        if bias == -1 and chochMode == "Switch bias on confirmed CHOCH" {
-          bias = 1
-          possibleShift = false
-        } else if bias == -1 {
-          possibleShift = true
-        }
-        highBroken = true
-      } else if max(o, c) > validHigh {
-        externalEvent = "Body crossed high · close back inside"
-      } else {
-        externalEvent = "Wick sweep of high"
-      }
-    }
-    if not closeAboveExternal and not isna(validLow) and not lowBroken and l < validLow {
-      if c < validLow {
-        externalEvent = bias == -1 ? (o >= validLow ? "External BOS down · body + close" : "External BOS down · close beyond") : bias == 1 ? (o >= validLow ? "External major CHOCH down · body + close" : "External major CHOCH down · close beyond") : "External break down · bias not established"
-        if bias == 1 and chochMode == "Switch bias on confirmed CHOCH" {
-          bias = -1
-          possibleShift = false
-        } else if bias == 1 {
-          possibleShift = true
-        }
-        lowBroken = true
-      } else if min(o, c) < validLow {
-        externalEvent = "Body crossed low · close back inside"
-      } else {
-        externalEvent = "Wick sweep of low"
-      }
-    }
-    if idmSide == 1 and not isna(idmLevel) and h > idmLevel {
-      idmTaken = true
-    }
-    if idmSide == 0 and not isna(idmLevel) and l < idmLevel {
-      idmTaken = true
-    }
-  }
-
-  biasText = bias == 1 ? "Bullish" : bias == -1 ? "Bearish" : "Not established"
-  highText = not isna(validHigh) ? (highBroken ? "High (broken) " : "High ") + str(round(validHigh, 2)) : "WAIT valid high"
-  lowText = not isna(validLow) ? (lowBroken ? "Low (broken) " : "Low ") + str(round(validLow, 2)) : "WAIT valid low"
-  candidateText = not isna(candidateHigh) ? (highAmbiguous ? "Candidate high role ambiguous · " + str(highCount) + " swings" : "Candidate high " + str(round(candidateHigh, 2))) : ""
-  candidateLowText = not isna(candidateLow) ? (lowAmbiguous ? "Candidate low role ambiguous · " + str(lowCount) + " swings" : "Candidate low " + str(round(candidateLow, 2))) : ""
-  candidateText = candidateLowText == "" ? candidateText : candidateText == "" ? candidateLowText : candidateText + " · " + candidateLowText
-  rangeText = not isna(validHigh) and not isna(validLow) ? highText + " · " + lowText : not isna(validHigh) ? highText + " · WAIT valid low" : not isna(validLow) ? "WAIT valid high · " + lowText : "WAIT · valid range incomplete"
-  rangeText = candidateText == "" ? rangeText : rangeText + " · " + candidateText
-  statusText = sampleHigh.size() < window ? "WAIT · building reference structure" : highAmbiguous or lowAmbiguous ? "WAIT · swing role ambiguous" : possibleShift ? "Possible shift · awaiting new structure" : eventText != "" ? eventText : biasText
-  if externalEvent != "" {
-    statusText = externalEvent
-    if possibleShift {
-      statusText = statusText + " · Possible shift · awaiting new structure"
-    }
-    if highAmbiguous or lowAmbiguous or eventText == "WAIT · swing role ambiguous" {
-      statusText = statusText + " · WAIT · swing role ambiguous"
-    }
-  }
-  idmText = isna(idmLevel) ? "IDM proxy not formed" : idmTaken ? "IDM proxy taken · look for POI" : "IDM proxy waiting · " + str(round(idmLevel, 2))
-  return biasText, rangeText, statusText, idmText, validHigh, validLow, highBroken, lowBroken
+fn active(side) {
+  return not isna(side.get(valid)) and (isna(side.get(broken)) or side.get(broken) != side.get(valid + 2))
 }
 
-chartBias, chartRange, chartStatus, chartIdm, chartValidHigh, chartValidLow, chartHighBroken, chartLowBroken = structure(open, high, low, close, isconfirmed, true, true)
-contextOpen = open(contextTf, 1)
-contextHigh = high(contextTf, 1)
-contextLow = low(contextTf, 1)
-contextClose = close(contextTf, 1)
-contextMs = 604800000
-if contextTf == "4h" { contextMs = 14400000 }
-if contextTf == "1D" { contextMs = 86400000 }
-contextKey = contextTf == "1W" ? floor((time - 345600000) / contextMs) : floor(time / contextMs)
-contextReady = contextMs > interval
-contextBias, contextRange, contextStatus, contextIdm, contextValidHigh, contextValidLow, contextHighBroken, contextLowBroken = structure(contextOpen, contextHigh, contextLow, contextClose, changed(contextKey), showContext and contextReady, false)
-setupOpen = open(setupTf, 1)
-setupHigh = high(setupTf, 1)
-setupLow = low(setupTf, 1)
-setupClose = close(setupTf, 1)
-setupMs = 86400000
-if setupTf == "1h" { setupMs = 3600000 }
-if setupTf == "4h" { setupMs = 14400000 }
-setupReady = setupMs > interval
-setupBias, setupRange, setupStatus, setupIdm, setupValidHigh, setupValidLow, setupHighBroken, setupLowBroken = structure(setupOpen, setupHigh, setupLow, setupClose, changed(floor(time / setupMs)), showSetup and setupReady, false)
+fn hasRange(highSide, lowSide) {
+  return active(highSide) and active(lowSide) and highSide.get(valid) > lowSide.get(valid)
+}
 
-table(tablePos)
+fn setSwing(side, field, price, extremeBar, knownBar) {
+  side.set(field, price)
+  side.set(field + 1, extremeBar)
+  side.set(field + 2, knownBar)
+}
+
+fn addReference(book, price, extremeBar, knownBar) {
+  exists = false
+  for i = 0 to book.size() - 1 by 3 {
+    if book.get(i) == price {
+      exists = true
+      break
+    }
+  }
+  overflow = not exists and book.size() >= 24
+  if not exists and not overflow {
+    book.push(price)
+    book.push(extremeBar)
+    book.push(knownBar)
+  }
+  return overflow
+}
+
+fn breakEvidence(price, o, extreme, c, previousClose, direction) {
+  evidence = ""
+  if beyond(extreme, price, direction) {
+    openOutside = beyond(o, price, direction)
+    if beyond(c, price, direction) {
+      evidence = openOutside and not isna(previousClose) and not beyond(previousClose, price, direction) ? "Gap · close beyond" : "Close beyond"
+    } else {
+      evidence = openOutside ? "Body cross · close inside" : "Wick sweep"
+    }
+  }
+  return evidence
+}
+
+fn recordExternal(market, side, direction, o, extreme, c, previousClose, hadRange) {
+  evidence = ""
+  title = ""
+  didBreak = false
+  if side.get(validOn) < bar {
+    evidence = breakEvidence(side.get(valid), o, extreme, c, previousClose, direction)
+    didBreak = beyond(c, side.get(valid), direction)
+    if didBreak {
+      side.set(broken, side.get(valid + 2))
+      stateBias = market.get(bias)
+      statePending = market.get(pending)
+      title = not hadRange and stateBias == 0 and statePending == 0 ? "Boundary break" : stateBias == 0 or statePending != 0 ? "Range breakout" : stateBias == direction ? "BOS" : "Major CHOCH"
+    } else {
+      title = evidence
+    }
+  }
+  return title, evidence, didBreak
+}
+
+fn recordInternal(market, side, direction, extreme, c, blocked) {
+  event = ""
+  knownBar = side.get(turn + 2)
+  if not blocked and not isna(side.get(turn)) and knownBar < bar and (isna(side.get(internalTaken)) or side.get(internalTaken) != knownBar) {
+    if beyond(c, side.get(turn), direction) {
+      context = market.get(pending) == 0 ? market.get(bias) : 0
+      event = context == -direction ? "Minor CHOCH" : "Internal break"
+      side.set(internalTaken, knownBar)
+    } else if beyond(extreme, side.get(turn), direction) {
+      event = "Internal sweep"
+    }
+  }
+  return event
+}
+
+fn canBeCandidate(market, side, price, direction) {
+  return not active(side) or (market.get(pending) == -direction and beyond(side.get(valid), price, direction))
+}
+
+fn readTurn(market, side, opposite, references, oppositePullbacks, price, extremeBar, direction, hadRange) {
+  setSwing(side, turn, price, extremeBar, bar)
+  overflow = addReference(oppositePullbacks, price, extremeBar, bar)
+  opposite.set(pullbacksOverflow, overflow or opposite.get(pullbacksOverflow))
+  if canBeCandidate(market, side, price, direction) {
+    if isna(side.get(legPrice)) or beyond(price, side.get(legPrice), direction) {
+      side.set(legPrice, price)
+      side.set(legBar, extremeBar)
+    }
+    building = market.get(bias) == 0 and market.get(pending) == 0 and not hadRange
+    count = building ? 0 : references.size()
+    referencePrice = na
+    referenceKnown = na
+    if count == 3 {
+      referencePrice = references.first()
+      referenceKnown = references.get(2)
+    } else if count == 0 and opposite.get(turn + 1) < extremeBar and beyond(price, opposite.get(turn), direction) {
+      referencePrice = opposite.get(turn)
+      referenceKnown = opposite.get(turn + 2)
+    }
+    setSwing(side, candidate, price, extremeBar, bar)
+    side.set(candidateReference, referencePrice)
+    side.set(candidateReferenceKnown, referenceKnown)
+    side.set(candidateAmbiguous, (not building and side.get(referencesOverflow)) or count > 3)
+  }
+}
+
+fn extendsSwing(market, side, price, extreme, direction) {
+  return not isna(extreme) and beyond(extreme, price, direction) and (market.get(pending) != -direction or not active(side) or beyond(side.get(valid), extreme, direction))
+}
+
+fn expireCandidate(market, side, extreme, direction) {
+  price = side.get(candidate)
+  if not isna(price) {
+    leg = side.get(legPrice)
+    if beyond(extreme, extendsSwing(market, side, price, leg, direction) ? leg : price, direction) {
+      side.set(candidate, na)
+    }
+  }
+}
+
+fn updateLeg(market, side, extreme, direction) {
+  sideOpen = not active(side)
+  developsOpposite = market.get(pending) == -direction and not sideOpen
+  if not sideOpen and not developsOpposite {
+    side.set(legPrice, na)
+    side.set(legBar, na)
+  } else if (sideOpen and market.get(pending) != -direction) or not isna(side.get(legPrice)) {
+    if isna(side.get(legPrice)) or beyond(extreme, side.get(legPrice), direction) {
+      side.set(legPrice, extreme)
+      side.set(legBar, bar)
+    }
+  }
+}
+
+fn resetLeg(side, candles, direction, afterBar, currentExtreme) {
+  price = na
+  extremeBar = na
+  // The list contains only prior confirmed candles, ordered oldest first.
+  firstBar = bar - candles.size()
+  for index = max(0, afterBar + 1 - firstBar) to candles.size() - 1 {
+    value = candles.get(index)
+    if isna(price) or beyond(value, price, direction) {
+      price = value
+      extremeBar = firstBar + index
+    }
+  }
+  if bar > afterBar and (isna(price) or beyond(currentExtreme, price, direction)) {
+    price = currentExtreme
+    extremeBar = bar
+  }
+  side.set(legPrice, price)
+  side.set(legBar, extremeBar)
+}
+
+fn publish(market, side, opposite, pullbacks, oppositeCandles, oppositeExtreme, price, extremeBar, knownBar, legExtreme, legExtremeBar, direction) {
+  extends = extendsSwing(market, side, price, legExtreme, direction)
+  priceOut = extends ? legExtreme : price
+  barOut = extends ? legExtremeBar : extremeBar
+  fits = not active(opposite) or beyond(priceOut, opposite.get(valid), direction)
+  fresh = isna(side.get(valid)) or knownBar != side.get(valid + 2)
+  if fits and fresh {
+    setSwing(side, valid, priceOut, barOut, knownBar)
+    side.set(legPrice, na)
+    side.set(legBar, na)
+    side.set(validOn, bar)
+    side.set(candidate, na)
+    pullbacks.clear()
+    side.set(pullbacksOverflow, false)
+    if not isna(opposite.get(turn)) and opposite.get(turn + 1) >= barOut {
+      overflow = addReference(pullbacks, opposite.get(turn), opposite.get(turn + 1), opposite.get(turn + 2))
+      side.set(pullbacksOverflow, overflow)
+    }
+    if not active(opposite) or market.get(pending) == direction {
+      resetLeg(opposite, oppositeCandles, -direction, barOut, oppositeExtreme)
+    } else {
+      opposite.set(legPrice, na)
+      opposite.set(legBar, na)
+    }
+  }
+}
+
+fn continuation(market, side, opposite, references, pullbacks, oppositePullbacks, candles, extreme, direction, blocked) {
+  eligible = -1
+  ambiguous = side.get(pullbacksOverflow)
+  if not blocked and not ambiguous {
+    for i = 0 to pullbacks.size() - 1 by 3 {
+      price = pullbacks.get(i)
+      if pullbacks.get(i + 1) >= side.get(valid + 1) and beyond(side.get(valid), price, direction) {
+        if eligible >= 0 {
+          ambiguous = true
+          break
+        }
+        eligible = i
+      }
+    }
+    if not ambiguous and eligible >= 0 {
+      price = pullbacks.get(eligible)
+      if not active(opposite) or beyond(price, opposite.get(valid), direction) {
+        publish(market, opposite, side, oppositePullbacks, candles, extreme, price, pullbacks.get(eligible + 1), pullbacks.get(eligible + 2), opposite.get(legPrice), opposite.get(legBar), -direction)
+      }
+    }
+  }
+  pullbacks.clear()
+  side.set(pullbacksOverflow, false)
+  references.clear()
+  side.set(referencesOverflow, false)
+  return not blocked and ambiguous
+}
+
+fn takeIDM(side, references, opposingExtreme, direction) {
+  competing = side.get(referencesOverflow) or references.size() > 3
+  taken = not competing and not isna(side.get(idm)) and isna(side.get(idmTaken)) and side.get(idmFormed) < bar and beyond(opposingExtreme, side.get(idm), -direction)
+  takenPrice = taken ? side.get(idm) : na
+  if taken {
+    side.set(idmTaken, bar)
+  }
+  for i = references.size() - 3 to 0 by -3 {
+    if beyond(opposingExtreme, references.get(i), -direction) {
+      references.remove(i + 2)
+      references.remove(i + 1)
+      references.remove(i)
+    }
+  }
+  if competing {
+    side.set(idm, na)
+    side.set(idmFormed, na)
+    side.set(idmTaken, na)
+    if not side.get(referencesOverflow) and references.size() == 3 {
+      setSwing(side, idm, references.first(), references.get(1), references.get(2))
+      side.set(idmFormed, bar)
+    }
+  }
+  return takenPrice
+}
+
+fn validate(market, side, opposite, pullbacks, oppositeCandles, opposingExtreme, closingPrice, closingBar, direction) {
+  price = side.get(candidate)
+  ambiguous = false
+  if not isna(price) {
+    ambiguous = side.get(candidateAmbiguous)
+    if not ambiguous and side.get(candidateReferenceKnown) < bar and beyond(opposingExtreme, side.get(candidateReference), -direction) {
+      if canBeCandidate(market, side, price, direction) {
+        useClosing = not isna(closingPrice) and (isna(side.get(legPrice)) or beyond(closingPrice, side.get(legPrice), direction))
+        leg = useClosing ? closingPrice : side.get(legPrice)
+        legAt = useClosing ? closingBar : side.get(legBar)
+        publish(market, side, opposite, pullbacks, oppositeCandles, opposingExtreme, price, side.get(candidate + 1), side.get(candidate + 2), leg, legAt, direction)
+      }
+    }
+  }
+  return ambiguous
+}
+
+fn simpleStructure(side, opposite, references, extreme, direction) {
+  found = false
+  if not isna(side.get(turn)) and not isna(opposite.get(turn)) and side.get(turn + 1) < opposite.get(turn + 1) and opposite.get(turn + 1) < bar and beyond(extreme, side.get(turn), direction) {
+    knownBar = opposite.get(turn + 2)
+    if isna(side.get(lastPattern)) or side.get(lastPattern) != knownBar {
+      found = true
+      side.set(lastPattern, knownBar)
+      price = opposite.get(turn)
+      if beyond(price, side.get(referenceAnchor), direction) {
+        references.clear()
+        side.set(referencesOverflow, false)
+      }
+      if references.size() == 0 and not side.get(referencesOverflow) {
+        side.set(referenceAnchor, side.get(turn))
+      }
+      overflow = addReference(references, price, opposite.get(turn + 1), knownBar)
+      side.set(referencesOverflow, overflow or side.get(referencesOverflow))
+      if references.size() == 3 and not side.get(referencesOverflow) {
+        if isna(side.get(idm)) or side.get(idm + 2) != references.get(2) {
+          setSwing(side, idm, references.first(), references.get(1), references.get(2))
+          side.set(idmFormed, bar)
+          side.set(idmTaken, na)
+        }
+      }
+    }
+  }
+  return found
+}
+
+fn beginShift(market, invalidated, references, direction, event, priorHigh, priorLow) {
+  major = event == "Major CHOCH"
+  if major or (event == "Range breakout" and market.get(pending) != direction) {
+    market.set(pending, direction)
+    market.set(pendingSince, bar)
+    market.set(baselineHigh, priorHigh)
+    market.set(baselineLow, priorLow)
+    if major {
+      invalidated.set(idm, na)
+      invalidated.set(idmFormed, na)
+      invalidated.set(idmTaken, na)
+      references.clear()
+      invalidated.set(referencesOverflow, false)
+      invalidated.set(candidate, na)
+    }
+  }
+}
+
+fn resolveBias(market, highSide, lowSide) {
+  direction = market.get(pending)
+  if direction != 0 and hasRange(highSide, lowSide) and highSide.get(validOn) >= market.get(pendingSince) and lowSide.get(validOn) >= market.get(pendingSince) and beyond(highSide.get(valid), market.get(baselineHigh), direction) and beyond(lowSide.get(valid), market.get(baselineLow), direction) {
+    market.set(bias, direction)
+    market.set(pending, 0)
+  }
+}
+
+fn keepDrawing(book, handle, limit) {
+  book.push(handle)
+  if book.size() > limit {
+    delete(book.shift())
+  }
+}
+
+fn eventLabel(book, price, title, direction, shade) {
+  if title != "" and not isna(price) {
+    handle = label(bar, price, title, color = shade, textcolor = #FFFFFF, place = direction == 1 ? above : below, size = tiny)
+    keepDrawing(book, handle, 50)
+  }
+}
+
+fn tagSwing(at, price, previous, direction, shade) {
+  tag = direction == 1 ? (isna(previous) ? "H" : price > previous ? "HH" : price < previous ? "LH" : "EQH") : (isna(previous) ? "L" : price > previous ? "HL" : price < previous ? "LL" : "EQL")
+  return label(at, price, tag, color = alpha(shade, 0.17), textcolor = shade, place = direction == 1 ? above : below, size = tiny)
+}
+
+fn addExternalPivot(pivots, at, price, direction) {
+  index = pivots.size()
+  while index > 0 {
+    if pivots.get(index - 3) <= at {
+      break
+    }
+    index = index - 3
+  }
+  pivots.insert(index, at)
+  pivots.insert(index + 1, price)
+  pivots.insert(index + 2, direction)
+  if pivots.size() > 153 {
+    pivots.shift()
+    pivots.shift()
+    pivots.shift()
+  }
+}
+
+fn drawExternal(pivots, shade) {
+  retained = list()
+  for index = 0 to pivots.size() - 1 by 3 {
+    at = pivots.get(index)
+    price = pivots.get(index + 1)
+    direction = pivots.get(index + 2)
+    length = retained.size()
+    if length == 0 or retained.last() != direction {
+      retained.push(at)
+      retained.push(price)
+      retained.push(direction)
+    } else if beyond(price, retained.get(length - 2), direction) {
+      retained.set(length - 3, at)
+      retained.set(length - 2, price)
+    }
+  }
+  priorHigh = na
+  priorLow = na
+  for index = 0 to retained.size() - 1 by 3 {
+    at = retained.get(index)
+    price = retained.get(index + 1)
+    direction = retained.get(index + 2)
+    if index > 0 {
+      line(retained.get(index - 3), retained.get(index - 2), at, price, color = shade, width = 2)
+    }
+    tagSwing(at, price, direction == 1 ? priorHigh : priorLow, direction, shade)
+    if direction == 1 {
+      priorHigh = price
+    } else {
+      priorLow = price
+    }
+  }
+}
+
+fn syncLevel(levels, side, visible, shade) {
+  state previousPrice = na
+  state previousKnown = na
+  state previousAt = na
+  price = side.get(valid)
+  known = side.get(valid + 2)
+  if not isna(previousPrice) and (not visible or previousKnown != known or previousPrice != price) {
+    handle = line(previousAt, previousPrice, max(previousAt + 1, bar), previousPrice, color = alpha(shade, 0.26), width = 2)
+    keepDrawing(levels, handle, 50)
+  }
+  previousPrice = visible ? price : na
+  previousKnown = known
+  previousAt = side.get(valid + 1)
+}
+
+fn activeLine(side, shade) {
+  if active(side) {
+    line(side.get(valid + 1), side.get(valid), rightedge, side.get(valid), color = shade, width = 2, extend = right)
+  }
+}
+
+// Candidates and IDM rays start when they first become visible, not at the
+// swing's earlier extreme. Draw them from the final state of this worker run.
+fn transientLine(price, known, visible, shade, pattern) {
+  state start = na
+  state previousPrice = na
+  state previousKnown = na
+  if isconfirmed {
+    if visible and not isna(price) {
+      if isna(start) or previousPrice != price or previousKnown != known {
+        start = bar
+      }
+    } else {
+      start = na
+    }
+    previousPrice = price
+    previousKnown = known
+  }
+  if islast and not isna(start) {
+    line(start, price, rightedge, price, color = shade, style = pattern, extend = right)
+  }
+}
+
+fn activeIdm(side, refs) {
+  return not side.get(referencesOverflow) and refs.size() <= 3 and isna(side.get(idmTaken))
+}
+
+fn idmStatus(side, refs) {
+  return side.get(referencesOverflow) or refs.size() > 3 ? "WAIT · IDM references" : isna(side.get(idm)) ? "IDM not formed" : isna(side.get(idmTaken)) ? "IDM formed · " + str(round(side.get(idm), decimals)) : "IDM taken · check POI"
+}
+
+fn formatLevel(side) {
+  return active(side) ? str(round(side.get(valid), decimals)) : "—"
+}
+
+fn structural(title) {
+  return title == "BOS" or title == "Major CHOCH" or title == "Range breakout" or title == "Boundary break"
+}
+
+state highSide = list()
+state lowSide = list()
+state highReferences = list()
+state lowReferences = list()
+state highPullbacks = list()
+state lowPullbacks = list()
+state recentHigh = list()
+state recentLow = list()
+state market = list()
+state historicalLevels = list()
+state externalPivots = list()
+state eventLabels = list()
+state internalLegs = list()
+state internalTags = list()
+state previousInternalHigh = na
+state previousInternalLow = na
+state motherHigh = na
+state motherLow = na
+state outsidePending = false
+state legDirection = 0
+state legExtreme = na
+state legExtremeBar = na
+state previousClose = na
+state latestEvent = "—"
+state shift = ""
+state note = ""
+
+if isfirst {
+  for i = 0 to 25 {
+    highSide.push(na)
+    lowSide.push(na)
+  }
+  highSide.set(referencesOverflow, false)
+  highSide.set(pullbacksOverflow, false)
+  lowSide.set(referencesOverflow, false)
+  lowSide.set(pullbacksOverflow, false)
+  market.push(0)
+  market.push(0)
+  market.push(na)
+  market.push(na)
+  market.push(na)
+}
+
+highColor = #209782
+lowColor = #B65362
+idmColor = #B0802D
+internalColor = #6084B8
+externalColor = #E4AD51
+if isconfirmed {
+  tickSize = tick
+  o = round(open / tickSize) * tickSize
+  h = round(high / tickSize) * tickSize
+  l = round(low / tickSize) * tickSize
+  c = round(close / tickSize) * tickSize
+  note = ""
+  highActive = active(highSide)
+  lowActive = active(lowSide)
+  priorHigh = highSide.get(valid)
+  priorLow = lowSide.get(valid)
+  hadRange = highActive and lowActive and priorHigh > priorLow
+  hitsExternalBoth = highActive and lowActive and h > priorHigh and l < priorLow
+  hitsInternalBoth = h > highSide.get(turn) and l < lowSide.get(turn)
+  upper = h > motherHigh
+  lower = l < motherLow
+  outside = upper and lower
+  both = hitsExternalBoth or hitsInternalBoth or outside
+
+  upEvent = ""
+  downEvent = ""
+  upEvidence = ""
+  downEvidence = ""
+  upBreak = false
+  downBreak = false
+  if highActive {
+    upEvent, upEvidence, upBreak = recordExternal(market, highSide, 1, o, h, c, previousClose, hadRange)
+  }
+  if lowActive {
+    downEvent, downEvidence, downBreak = recordExternal(market, lowSide, -1, o, l, c, previousClose, hadRange)
+  }
+  internalUpper = ""
+  internalLower = ""
+  if showInternal {
+    if upEvent == "" {
+      internalUpper = recordInternal(market, highSide, 1, h, c, both)
+    }
+    if downEvent == "" {
+      internalLower = recordInternal(market, lowSide, -1, l, c, both)
+    }
+  }
+  expireCandidate(market, highSide, h, 1)
+  expireCandidate(market, lowSide, l, -1)
+
+  newHigh = false
+  newLow = false
+  if isna(motherHigh) {
+    motherHigh = h
+    motherLow = l
+  } else if outside {
+    motherHigh = h
+    motherLow = l
+    outsidePending = true
+    nextExtreme = legDirection == 1 ? h : l
+    if legDirection != 0 and beyond(nextExtreme, legExtreme, legDirection) {
+      legExtreme = nextExtreme
+      legExtremeBar = bar
+    }
+  } else if (upper or lower) and not both {
+    direction = upper ? 1 : -1
+    motherHigh = h
+    motherLow = l
+    outsidePending = false
+    nextExtreme = direction == 1 ? h : l
+    if legDirection != direction {
+      if legDirection == 1 {
+        readTurn(market, highSide, lowSide, highReferences, lowPullbacks, legExtreme, legExtremeBar, 1, hasRange(highSide, lowSide))
+        newHigh = true
+      } else if legDirection == -1 {
+        readTurn(market, lowSide, highSide, lowReferences, highPullbacks, legExtreme, legExtremeBar, -1, hasRange(highSide, lowSide))
+        newLow = true
+      }
+      legDirection = direction
+      legExtreme = nextExtreme
+      legExtremeBar = bar
+    } else if beyond(nextExtreme, legExtreme, direction) {
+      legExtreme = nextExtreme
+      legExtremeBar = bar
+    }
+  }
+
+  sequenceBlocked = both or outsidePending
+  resetLow = upBreak and (upEvent == "Major CHOCH" or upEvent == "Range breakout")
+  resetHigh = downBreak and (downEvent == "Major CHOCH" or downEvent == "Range breakout")
+  closingLow = resetLow and not active(lowSide) ? lowSide.get(legPrice) : na
+  closingHigh = resetHigh and not active(highSide) ? highSide.get(legPrice) : na
+  closingLowBar = lowSide.get(legBar)
+  closingHighBar = highSide.get(legBar)
+  if upBreak {
+    highSide.set(legPrice, h)
+    highSide.set(legBar, bar)
+    if resetLow {
+      lowSide.set(legPrice, na)
+      lowSide.set(legBar, na)
+    }
+    if upEvent == "Major CHOCH" or (upEvent == "Range breakout" and market.get(pending) != 1) {
+      shift = upEvent == "Major CHOCH" ? "Possible shift" : "Range breakout"
+    }
+    beginShift(market, lowSide, lowReferences, 1, upEvent, priorHigh, priorLow)
+    if continuation(market, highSide, lowSide, highReferences, highPullbacks, lowPullbacks, recentHigh, h, 1, sequenceBlocked) {
+      note = "WAIT · competing continuation swings"
+    }
+  }
+  if downBreak {
+    lowSide.set(legPrice, l)
+    lowSide.set(legBar, bar)
+    if resetHigh {
+      highSide.set(legPrice, na)
+      highSide.set(legBar, na)
+    }
+    if downEvent == "Major CHOCH" or (downEvent == "Range breakout" and market.get(pending) != -1) {
+      shift = downEvent == "Major CHOCH" ? "Possible shift" : "Range breakout"
+    }
+    beginShift(market, highSide, highReferences, -1, downEvent, priorHigh, priorLow)
+    if continuation(market, lowSide, highSide, lowReferences, lowPullbacks, highPullbacks, recentLow, l, -1, sequenceBlocked) {
+      note = "WAIT · competing continuation swings"
+    }
+  }
+
+  idmUp = na
+  idmDown = na
+  newInternalLow = false
+  newInternalHigh = false
+  if not sequenceBlocked {
+    if highReferences.size() != 0 or highSide.get(referencesOverflow) or not isna(highSide.get(idm)) {
+      idmUp = takeIDM(highSide, highReferences, l, 1)
+    }
+    if lowReferences.size() != 0 or lowSide.get(referencesOverflow) or not isna(lowSide.get(idm)) {
+      idmDown = takeIDM(lowSide, lowReferences, h, -1)
+    }
+    highAmbiguous = validate(market, highSide, lowSide, highPullbacks, recentLow, l, closingHigh, closingHighBar, 1)
+    lowAmbiguous = validate(market, lowSide, highSide, lowPullbacks, recentHigh, h, closingLow, closingLowBar, -1)
+    if highAmbiguous or lowAmbiguous {
+      note = "WAIT · competing swing references"
+    }
+    if legDirection == 1 {
+      newInternalLow = simpleStructure(highSide, lowSide, highReferences, h, 1)
+    } else if legDirection == -1 {
+      newInternalHigh = simpleStructure(lowSide, highSide, lowReferences, l, -1)
+    }
+    resolveBias(market, highSide, lowSide)
+  } else {
+    note = "WAIT · two-sided bar"
+  }
+  updateLeg(market, highSide, h, 1)
+  updateLeg(market, lowSide, l, -1)
+  recentHigh.push(h)
+  recentLow.push(l)
+  if recentHigh.size() > 500 {
+    recentHigh.shift()
+    recentLow.shift()
+  }
+  previousClose = c
+
+  syncLevel(historicalLevels, highSide, active(highSide), highColor)
+  syncLevel(historicalLevels, lowSide, active(lowSide), lowColor)
+  if upEvent != "" or downEvent != "" {
+    latestEvent = upEvent != "" ? upEvent + " ↑" : downEvent + " ↓"
+    if showEvidence or structural(upEvent) {
+      eventLabel(eventLabels, high, showEvidence and upEvidence == "Gap · close beyond" ? upEvent + " · gap close" : upEvent, 1, highColor)
+    }
+    if showEvidence or structural(downEvent) {
+      eventLabel(eventLabels, low, showEvidence and downEvidence == "Gap · close beyond" ? downEvent + " · gap close" : downEvent, -1, lowColor)
+    }
+  } else if showInternal {
+    eventLabel(eventLabels, high, internalUpper, 1, internalColor)
+    eventLabel(eventLabels, low, internalLower, -1, internalColor)
+  }
+  if highSide.get(validOn) == bar {
+    eventLabel(eventLabels, highSide.get(valid), "Valid high", 1, highColor)
+    if showExternalZigzag {
+      addExternalPivot(externalPivots, highSide.get(valid + 1), highSide.get(valid), 1)
+    }
+  }
+  if lowSide.get(validOn) == bar {
+    eventLabel(eventLabels, lowSide.get(valid), "Valid low", -1, lowColor)
+    if showExternalZigzag {
+      addExternalPivot(externalPivots, lowSide.get(valid + 1), lowSide.get(valid), -1)
+    }
+  }
+  if not isna(idmUp) {
+    eventLabel(eventLabels, idmUp, "IDM taken", -1, idmColor)
+  }
+  if not isna(idmDown) {
+    eventLabel(eventLabels, idmDown, "IDM taken", 1, idmColor)
+  }
+  if showInternalZigzag {
+    if newHigh {
+      price = highSide.get(turn)
+      at = highSide.get(turn + 1)
+      keepDrawing(internalTags, tagSwing(at, price, previousInternalHigh, 1, internalColor), 51)
+      previousInternalHigh = price
+      if not isna(lowSide.get(turn)) {
+        keepDrawing(internalLegs, line(lowSide.get(turn + 1), lowSide.get(turn), at, price, color = internalColor), 50)
+      }
+    }
+    if newLow {
+      price = lowSide.get(turn)
+      at = lowSide.get(turn + 1)
+      keepDrawing(internalTags, tagSwing(at, price, previousInternalLow, -1, internalColor), 51)
+      previousInternalLow = price
+      if not isna(highSide.get(turn)) {
+        keepDrawing(internalLegs, line(highSide.get(turn + 1), highSide.get(turn), at, price, color = internalColor), 50)
+      }
+    }
+  }
+  if showInternal and newInternalHigh {
+    eventLabel(eventLabels, highSide.get(turn), "Internal high valid", 1, internalColor)
+  }
+  if showInternal and newInternalLow {
+    eventLabel(eventLabels, lowSide.get(turn), "Internal low valid", -1, internalColor)
+  }
+}
+
+transientLine(highSide.get(candidate), highSide.get(candidate + 2), not highSide.get(candidateAmbiguous), highColor, dashed)
+transientLine(lowSide.get(candidate), lowSide.get(candidate + 2), not lowSide.get(candidateAmbiguous), lowColor, dashed)
+setupDirection = market.get(pending) != 0 ? market.get(pending) : market.get(bias) != 0 ? market.get(bias) : legDirection
+setupIsLow = setupDirection == -1
+setupPrice = setupIsLow ? lowSide.get(idm) : highSide.get(idm)
+setupKnown = setupIsLow ? lowSide.get(idm + 2) : highSide.get(idm + 2)
+setupVisible = setupIsLow ? activeIdm(lowSide, lowReferences) : activeIdm(highSide, highReferences)
+transientLine(setupPrice, setupKnown, setupVisible, idmColor, dotted)
+
+table("Top right")
 if islast {
-  if not isna(chartValidHigh) {
-    line(bar, chartValidHigh, rightedge, chartValidHigh, color = chartHighBroken ? gray : red, width = 2, style = chartHighBroken ? dashed : solid)
-    label(rightedge, chartValidHigh, chartHighBroken ? "Broken external high" : "External valid high", color = chartHighBroken ? gray : red, textcolor = white, place = above, size = small)
+  if showExternalZigzag {
+    drawExternal(externalPivots, externalColor)
   }
-  if not isna(chartValidLow) {
-    line(bar, chartValidLow, rightedge, chartValidLow, color = chartLowBroken ? gray : green, width = 2, style = chartLowBroken ? dashed : solid)
-    label(rightedge, chartValidLow, chartLowBroken ? "Broken external low" : "External valid low", color = chartLowBroken ? gray : green, textcolor = white, place = below, size = small)
+  activeLine(highSide, highColor)
+  activeLine(lowSide, lowColor)
+  if showStatus {
+    idmText = setupIsLow ? idmStatus(lowSide, lowReferences) : idmStatus(highSide, highReferences)
+    statePending = market.get(pending)
+    stateBias = market.get(bias)
+    biasText = statePending != 0 ? shift + (statePending == 1 ? " ↑" : " ↓") : stateBias == 1 ? "Bullish" : stateBias == -1 ? "Bearish" : "Neutral"
+    validRange = hasRange(highSide, lowSide)
+    rangeText = formatLevel(lowSide) + " / " + formatLevel(highSide) + (validRange ? "" : " · developing")
+    wait = note != "" ? note : not validRange and statePending == 0 ? "WAIT · building structure" : not isna(highSide.get(candidate)) or not isna(lowSide.get(candidate)) ? "Candidate · waiting for confirmation" : "—"
+    cell(0, 0, "CTC", white, #252B36)
+    cell(1, 0, "Closed bars", white, #252B36)
+    cell(0, 1, "Bias", white, #252B36)
+    cell(1, 1, biasText, white, #252B36)
+    cell(0, 2, "Range L / H", white, #252B36)
+    cell(1, 2, rangeText, white, #252B36)
+    cell(0, 3, "Last external", white, #252B36)
+    cell(1, 3, latestEvent, white, #252B36)
+    cell(0, 4, "IDM", white, #252B36)
+    cell(1, 4, idmText, white, #252B36)
+    cell(0, 5, "State", white, #252B36)
+    cell(1, 5, wait, white, #252B36)
   }
-  cell(0, 0, "Candle to Candle · reading aid", white, #252b36)
-  cell(0, 1, "Reference · chart", white, #252b36)
-  cell(1, 1, chartBias + " · " + chartRange, white, #252b36)
-  cell(0, 2, "Current condition", white, #252b36)
-  cell(1, 2, chartStatus, white, #252b36)
-  cell(0, 3, "Context · " + contextTf, white, #252b36)
-  cell(1, 3, showContext ? (contextReady ? contextBias + " · " + contextRange + " · " + contextStatus : "Choose a timeframe above chart") : "OFF", white, #252b36)
-  cell(0, 4, "IDM/setup · " + setupTf, white, #252b36)
-  cell(1, 4, showSetup ? (setupReady ? setupIdm + " · " + setupStatus : "Choose a timeframe above chart") : "OFF", white, #252b36)
-  cell(0, 5, "Method limits", white, #252b36)
-  cell(1, 5, "Internal legs use a pivot proxy · HTF gaps unchecked", white, #252b36)
-  cell(0, 6, "Channel wording", white, #252b36)
-  cell(1, 6, "Channel says body break; close beyond is this setting's rule", white, #252b36)
-  cell(0, 7, "Swing role", white, #252b36)
-  cell(1, 7, swingMode == "Use fixed heuristic" ? "Heuristic · highest/lowest swing · bullish mirror provisional" : "WAIT on ambiguous role · bullish mirror provisional", white, #252b36)
 }

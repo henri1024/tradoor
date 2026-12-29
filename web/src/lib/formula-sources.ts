@@ -73,8 +73,8 @@ export const BUILT_IN: Record<string, { name: string; about: string; keywords: s
     name: 'Candle to Candle Structure',
     category: 'Levels and structure',
     where: 'on candles',
-    about: 'A Candle to Candle market-structure reading aid. It shows recent internal pivot legs and validated external ranges. A candidate waits for a close through the relevant opposing swing. Chart, context and IDM proxy states are separate. Pivot detection, IDM and the bullish mirror are indicator approximations.',
-    keywords: 'candle to candle market structure external internal valid high low BOS CHOCH IDM inducement pullback swing timeframe context setup learning',
+    about: 'A Candle to Candle market-structure reading aid. Structure is evaluated on the chart timeframe using closed candles; a BOS or CHOCH is confirmed only when a candle closes through the relevant opposing swing. Internal and external zigzags track short-term legs and broader ranges. IDM marks the inducement swing associated with a setup.',
+    keywords: 'candle to candle market structure chart timeframe closed candle close confirmed internal external zigzag BOS CHOCH break of structure change of character IDM inducement swing setup',
   },
   'tradoor.cvdaggregated': {
     name: 'CVD Aggregated',

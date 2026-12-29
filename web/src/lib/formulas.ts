@@ -19,6 +19,7 @@ import { api, type CommunityScript, type Script, type ScriptPreview } from './ap
 import { errorText } from './error-text';
 import { identity, session } from './owner';
 import { readJson, writePref } from './prefs';
+import { studyInputValues } from './study-schema';
 import { noteUsername, username } from './username';
 
 /** A script of the reader's own, or, with `by` its author's username, someone else's public one. */
@@ -162,8 +163,9 @@ export function formulaRuns(studies: string): FormulaRun[] {
       // A shared script says whose it is, on every chart it is on.
       const author = isOurs(kind!) ? null : (f.by ?? (f.public ? username() : null));
       const numbers = numberSettings(f.source);
-      const shown = params.filter((_, i) => numbers[i] ?? true);
-      return [{ id, label: [f.name, ...shown].join(' ') + (author ? ` · @${author}` : ''), source: f.source, inputs: params.map(Number) }];
+      const inputs = studyInputValues(kind!, params.map(Number));
+      const shown = params.slice(0, inputs.length).filter((_, i) => numbers[i] ?? true);
+      return [{ id, label: [f.name, ...shown].join(' ') + (author ? ` · @${author}` : ''), source: f.source, inputs }];
     });
 }
 

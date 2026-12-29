@@ -11,7 +11,7 @@ import { pointerDrag } from '../lib/drag';
 import { Portal } from 'solid-js/web';
 import { studyCatalog } from '../engine/client';
 import type { StudyMeta, StudyParam } from '../engine/protocol';
-import { currentDefault, entries, LAYER_DEFS, NOTES, otherOwners, paramOrder, paramUi, savedDefault, startingStyles, startingValues, studyId, studyNumbers, studyPlots, toHex, withScaleRow, withDefault, type NumberInput, type ParamUi, type StudyDefault, type StylePlot } from '../lib/study-schema';
+import { currentDefault, entries, LAYER_DEFS, NOTES, otherOwners, paramOrder, paramUi, savedDefault, startingStyles, startingValues, studyId, studyInputValues, studyNumbers, studyPlots, toHex, withScaleRow, withDefault, type NumberInput, type ParamUi, type StudyDefault, type StylePlot } from '../lib/study-schema';
 import { toast } from '../lib/toasts';
 import { dropOwner, numberOf, plotStyle, replaceStudy, splitList, withNumber, withPlot } from '../lib/study-style';
 import { CHART_THEME } from '../lib/theme';
@@ -58,7 +58,7 @@ export function StudySettings(props: { panel: ChartPanelState; target: string; m
   const patch = (next: Partial<ChartPanelState>) => patchPanel(props.panel.id, next);
 
   const values = (): number[] => {
-    const given = current().split(':').slice(1).map(Number);
+    const given = studyInputValues(kind, current().split(':').slice(1).map(Number));
     return (def()?.params ?? []).map((p, i) => (Number.isFinite(given[i]) ? given[i]! : p.default));
   };
   const setValue = (i: number, param: StudyParam, ui: ParamUi, value: number) => {

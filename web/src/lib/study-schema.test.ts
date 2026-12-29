@@ -1,7 +1,7 @@
 /// <reference lib="deno.ns" />
 import { assertEquals } from 'jsr:@std/assert@1';
 import type { StudyDefinition } from '../engine/protocol.ts';
-import { anotherId, CATEGORIES, currentDefault, defaultId, entries, instanceLabel, LAYER_DEFS, paramOrder, paramUi, searchEntries, startingStyles, startingValues, studyId, studyPlots, toHex, withScaleRow } from './study-schema.ts';
+import { anotherId, CATEGORIES, currentDefault, defaultId, entries, instanceLabel, LAYER_DEFS, paramOrder, paramUi, savedDefault, searchEntries, startingStyles, startingValues, studyId, studyInputValues, studyPlots, toHex, withScaleRow } from './study-schema.ts';
 
 const param = (name: string, value: number, min = 1, max = 1000, step = 1) => ({ name, default: value, min, max, step });
 const defs: StudyDefinition[] = [
@@ -124,6 +124,19 @@ Deno.test('saved inputs are started with where the study still takes them', () =
   assertEquals(startingValues(def, { params: [21, 5], styles: {} }), [21, 5]);
   assertEquals(startingValues(def, { params: [21, 50], styles: {} }), [21, 3], 'out of range now, as a script changed since might be');
   assertEquals(startingValues({ params: [...def.params, param('signal', 9)] }, { params: [21], styles: {} }), [21, 3, 9], 'an input added since keeps its default');
+});
+
+Deno.test('CTC saved layouts and defaults distinguish legacy pivot inputs from overlay toggles', () => {
+  const kind = 'fx-tradoor.ctcstructure';
+  const legacy = [2, 2, 1, 0, 1, 0, 0, 0, 0, 12];
+  const toggles = [0, 1, 1, 0, 1];
+  const defaults = { params: [1, 1, 0, 1, 1].map((v, i) => param(String(i), v, 0, 1)) };
+  assertEquals(studyInputValues(kind, legacy.slice(0, 9)), []);
+  assertEquals(studyInputValues(kind, legacy), []);
+  assertEquals(studyInputValues(kind, toggles), toggles);
+  assertEquals(studyInputValues('fx-other', legacy), legacy);
+  assertEquals(startingValues(defaults, savedDefault({ [kind]: { params: legacy } }, kind)), [1, 1, 0, 1, 1]);
+  assertEquals(startingValues(defaults, savedDefault({ [kind]: { params: toggles } }, kind)), toggles);
 });
 
 Deno.test('a study saved as the default keeps its own styles by kind and the pane’s by owner', () => {

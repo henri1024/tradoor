@@ -54,16 +54,11 @@ Each built-in's file gives exactly the numbers of the indicator it is named afte
 
 ## Candle to Candle Structure
 
-`ctcstructure.frost` is an overlay reading aid based on the Candle to Candle channel notes. It shows a chart-timeframe reference plus independently toggled context and IDM/setup timeframe layers. Each layer builds its own pivot and validation state from its own candles; a setup timeframe event cannot confirm the chart or context structure.
+`ctcstructure.frost` evaluates Candle to Candle structure on the chart timeframe. It processes closed candles and tracks inside bars, outside bars, internal swings, external levels, and inducement (IDM). A swing label can sit on an earlier extreme, but it appears only once the relevant candle confirms it.
 
-- A pivot stays a candidate until a later completed candle closes beyond the relevant opposing swing. The chart processes closed candles, and higher-timeframe layers sample the previous completed candle at a UTC timeframe boundary.
-- Confirmed alternating pivots are an **internal proxy**. A same-side pivot replaces the latest endpoint only if it extends the swing. The internal proxy skips a candle that qualifies as both a high and a low because OHLC cannot show their order. External valid levels need the opposing swing take. A same-direction external break is labelled BOS; an internal countertrend close is labelled minor CHOCH; an external countertrend close is labelled major CHOCH. These are simplified pivot-based labels, not a complete automated reading of every channel example.
-- **Recent legs per layer** keeps up to 12 legs by default from the candles loaded for the chart. Dotted blue lines connect internal pivots. Orange lines record the range each time its validated external high or low changes. Endpoints mark the pivot candles, although confirmation comes later. The setting accepts 0–100 legs per layer; 0 hides the legs and leaves the external level markers and table visible.
-- The `Pivot left` and `Pivot right` settings are an indicator pivot proxy, not a pivot definition prescribed by the channel. `IDM proxy` is also an explicit approximation of the channel's inducement/setup discussion.
-- The channel says “body break” without defining exact OHLC geometry. This indicator distinguishes a wick sweep, a body crossing that closes back inside, a body crossing that closes beyond, and a close beyond after a gap. External confirmation uses a close beyond.
-- Ambiguous swing roles default to `WAIT` as soon as multiple same-side pivots are competing. The table reports the number of swings and hides the competing price. An opposing close ends that candidate sequence without validating a disputed pivot. Breaks of previously validated external levels are still recorded. The optional fixed heuristic keeps the strongest eligible candidate and its own opposing level. The bullish mirror and IDM proxy remain practice hypotheses, not universal channel rules.
-- The indicator reports possible shifts after countertrend external breaks by default. It is observational and does not place orders or identify a POI.
-- The selected context and setup timeframes must be above the chart timeframe. The script checks this and suppresses a layer when it is equal to or below the chart. Frost Script reads higher-timeframe OHLCV, not lower-timeframe candles. The script waits for the previous higher-timeframe candle, but does not detect missing chart bars inside that candle; inspect data coverage before relying on an HTF state.
+- The overlay distinguishes wick sweeps, body crossings that close back inside a level, and closes beyond a level. It reports BOS, CHOCH, and possible shifts as the structure develops. Competing references and candles that touch both sides can leave the state waiting for confirmation.
+- Inputs control the external and internal zigzags, internal event labels, break evidence, and status table.
+- The indicator keeps its existing built-in ID. Saved inputs from the older pivot and higher-timeframe overlay load with the new defaults.
 
 ## Tests
 
